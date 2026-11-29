@@ -395,14 +395,7 @@ func writeResolvConf(dns []netip.Addr) error {
 		fmt.Fprintf(&b, "nameserver %s\n", a)
 	}
 	b.WriteString("options timeout:2 attempts:2\n")
-	// /etc/resolv.conf is a bind mount: truncate in place, don't rename.
-	f, err := os.OpenFile("/etc/resolv.conf", os.O_WRONLY|os.O_TRUNC|os.O_CREATE, 0o644)
-	if err != nil {
-		return err
-	}
-	if _, err := f.WriteString(b.String()); err != nil {
-		f.Close()
-		return err
-	}
-	return f.Close()
+	// /etc/resolv.conf is a bind mount: os.WriteFile truncates in place,
+	// whereas write-and-rename would fail across the mount.
+	return os.WriteFile("/etc/resolv.conf", []byte(b.String()), 0o644)
 }
