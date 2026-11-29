@@ -119,19 +119,6 @@ func (c *Client) SetLicense(ctx context.Context, id, token, license string) (*Ac
 	return &a, nil
 }
 
-// GetConsumerAccount fetches account details (WARP+ status, quota).
-func (c *Client) GetConsumerAccount(ctx context.Context, id, token string) (*Account, error) {
-	b, err := c.consumerDo(ctx, http.MethodGet, "/reg/"+url.PathEscape(id)+"/account", token, nil)
-	if err != nil {
-		return nil, err
-	}
-	var a Account
-	if err := json.Unmarshal(b, &a); err != nil {
-		return nil, fmt.Errorf("decode account: %w", err)
-	}
-	return &a, nil
-}
-
 // DeleteConsumer removes the registration.
 func (c *Client) DeleteConsumer(ctx context.Context, id, token string) error {
 	_, err := c.consumerDo(ctx, http.MethodDelete, "/reg/"+url.PathEscape(id), token, nil)
@@ -177,6 +164,9 @@ func (c *Client) FetchAccessJWT(ctx context.Context, team, clientID, clientSecre
 	loc := resp.Header.Get("Location")
 	tok, err := tokenFromWarpURL(loc)
 	if err != nil {
+		// Report the redirect target without its query, which is where the
+		// token travels.
+		loc, _, _ = strings.Cut(loc, "?")
 		return "", fmt.Errorf("access /warp redirect %q: %w", truncate(loc, 120), err)
 	}
 	return tok, nil
@@ -185,7 +175,8 @@ func (c *Client) FetchAccessJWT(ctx context.Context, team, clientID, clientSecre
 func tokenFromWarpURL(loc string) (string, error) {
 	u, err := url.Parse(loc)
 	if err != nil {
-		return "", err
+		// url.Parse quotes the whole URL in its error, token included.
+		return "", errors.New("malformed URL")
 	}
 	tok := u.Query().Get("token")
 	if tok == "" {

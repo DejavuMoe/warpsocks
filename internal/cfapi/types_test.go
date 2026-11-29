@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"net/netip"
 	"reflect"
+	"strings"
 	"testing"
 	"testing/quick"
 )
@@ -177,5 +178,43 @@ func TestTokenFromWarpURLProperty(t *testing.T) {
 	}
 	if err := quick.Check(f, nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The port list comes from the API: out-of-range values must not be
+// truncated into other ports, and the list must stay short.
+func TestPortListDropsInvalidPorts(t *testing.T) {
+	e := Endpoint{Ports: []int{0, -1, 70000, 2408, 65536, 500}}
+	if got := e.PortList(); !reflect.DeepEqual(got, []int{2408, 500}) {
+		t.Fatalf("ports = %v, want [2408 500]", got)
+	}
+	e = Endpoint{Ports: []int{0, 99999}}
+	if got := e.PortList(); !reflect.DeepEqual(got, DefaultPorts) {
+		t.Fatalf("ports = %v, want the defaults", got)
+	}
+	e = Endpoint{Ports: make([]int, 1000)}
+	for i := range e.Ports {
+		e.Ports[i] = 1000 + i
+	}
+	if got := e.PortList(); len(got) != maxPorts || got[0] != 1000 {
+		t.Fatalf("len = %d, want %d", len(got), maxPorts)
+	}
+}
+
+// An error answer can be up to 1 MiB; it must not end up in the log whole.
+func TestAPIErrorIsBounded(t *testing.T) {
+	long := strings.Repeat("x", 5000)
+	for _, body := range []string{long, `{"success":false,"errors":[{"code":1,"message":"` + long + `"}]}`} {
+		if n := len(newAPIError(500, []byte(body)).Error()); n > 300 {
+			t.Errorf("error is %d bytes long", n)
+		}
+	}
+}
+
+// A redirect that cannot be parsed must not leak its token into the error.
+func TestTokenFromWarpURLDoesNotEchoToken(t *testing.T) {
+	_, err := tokenFromWarpURL("com.cloudflare.warp://team/auth%zz?token=s3cr3t")
+	if err == nil || strings.Contains(err.Error(), "s3cr3t") {
+		t.Fatalf("err = %v", err)
 	}
 }

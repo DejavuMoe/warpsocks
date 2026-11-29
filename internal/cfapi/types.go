@@ -62,6 +62,9 @@ type Endpoint struct {
 // DefaultPorts is used when the API returns no port list.
 var DefaultPorts = []int{2408, 500, 1701, 4500}
 
+// maxPorts bounds the port list taken from the API (it sends four).
+const maxPorts = 16
+
 // Validate checks that the config contains what the tunnel needs.
 func (c *Config) Validate() error {
 	if len(c.Peers) == 0 || c.Peers[0].PublicKey == "" {
@@ -141,15 +144,25 @@ func (e *Endpoint) Addr(family int) (netip.Addr, error) {
 	return a.Unmap(), nil
 }
 
-// PortList returns the endpoint ports, falling back to DefaultPorts.
+// PortList returns the endpoint ports, falling back to DefaultPorts. The
+// list comes from the API and every port becomes an endpoint candidate the
+// watchdog tries before rebuilding, so invalid ports are dropped and the
+// length is bounded.
 func (e *Endpoint) PortList() []int {
-	if len(e.Ports) == 0 {
+	var out []int
+	for _, p := range e.Ports {
+		if p >= 1 && p <= 65535 && len(out) < maxPorts {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
 		return DefaultPorts
 	}
-	return e.Ports
+	return out
 }
 
-// APIError is a non-2xx answer from the API.
+// APIError is a non-2xx answer from the API. Message and Body are cut to
+// what is worth logging; the response itself can be up to 1 MiB.
 type APIError struct {
 	Status  int
 	Code    int
@@ -161,7 +174,7 @@ func (e *APIError) Error() string {
 	if e.Message != "" {
 		return fmt.Sprintf("cloudflare api: HTTP %d: code %d: %s", e.Status, e.Code, e.Message)
 	}
-	return fmt.Sprintf("cloudflare api: HTTP %d: %s", e.Status, truncate(e.Body, 200))
+	return fmt.Sprintf("cloudflare api: HTTP %d: %s", e.Status, e.Body)
 }
 
 // IsUnauthorized reports whether err means the registration is gone
@@ -190,11 +203,11 @@ type apiMessage struct {
 }
 
 func newAPIError(status int, body []byte) error {
-	ae := &APIError{Status: status, Body: string(body)}
+	ae := &APIError{Status: status, Body: truncate(string(body), 200)}
 	var env envelope
 	if json.Unmarshal(body, &env) == nil && len(env.Errors) > 0 {
 		ae.Code = env.Errors[0].Code
-		ae.Message = env.Errors[0].Message
+		ae.Message = truncate(env.Errors[0].Message, 200)
 	}
 	return ae
 }
