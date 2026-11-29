@@ -5,7 +5,7 @@
 ARG HEV_REPO=https://github.com/heiher/hev-socks5-server.git
 ARG HEV_COMMIT=78c89caf6e3df12169469d1c97fdbcf83f9c9056
 
-FROM alpine:3.22 AS hev
+FROM alpine:3.24 AS hev
 ARG HEV_REPO
 ARG HEV_COMMIT
 RUN apk add --no-cache build-base git linux-headers
