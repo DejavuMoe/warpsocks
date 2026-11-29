@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/quick"
 )
@@ -45,6 +46,7 @@ func TestValidation(t *testing.T) {
 		"SOCKS_PORT":     "70000",
 		"SOCKS_UDP_ADDR": "not-an-ip",
 		"WARP_RESERVED":  "maybe",
+		"WARP_DNS":       "1.1.1.1,fe80::1%eth0\nnameserver 192.0.2.1",
 	} {
 		t.Run(k, func(t *testing.T) {
 			t.Setenv(k, v)
@@ -103,5 +105,51 @@ func TestSecretFromFile(t *testing.T) {
 	}
 	if c.SocksPass != "s3cret" {
 		t.Fatalf("pass = %q", c.SocksPass)
+	}
+}
+
+// The service token is sent to https://<ZT_TEAM>.cloudflareaccess.com, so
+// the team must not be able to name another host.
+func TestZeroTrustTeamMustBeAName(t *testing.T) {
+	t.Setenv("WARP_MODE", "zerotrust")
+	t.Setenv("ZT_CLIENT_ID", "id.access")
+	t.Setenv("ZT_CLIENT_SECRET", "s")
+	for _, team := range []string{"evil.example/", "https://myteam", "user@evil.example", "my team", "evil.example#"} {
+		t.Setenv("ZT_TEAM", team)
+		if _, err := Load(); err == nil {
+			t.Errorf("ZT_TEAM=%q accepted", team)
+		}
+	}
+	t.Setenv("ZT_TEAM", "My-Team_1")
+	if _, err := Load(); err != nil {
+		t.Errorf("valid team rejected: %v", err)
+	}
+}
+
+// Credentials hev or a SOCKS5 client cannot represent are rejected up
+// front, without echoing them.
+func TestSocksCredentialValidation(t *testing.T) {
+	for name, pass := range map[string]string{
+		"too long":     strings.Repeat("p", 256),
+		"newline":      "a\nb",
+		"control char": "a\x01b",
+		"invalid utf8": "a\xffb",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("SOCKS_USER", "u")
+			t.Setenv("SOCKS_PASS", pass)
+			_, err := Load()
+			if err == nil {
+				t.Fatal("accepted")
+			}
+			if strings.Contains(err.Error(), pass) {
+				t.Fatal("error message contains the password")
+			}
+		})
+	}
+	t.Setenv("SOCKS_USER", "üser")
+	t.Setenv("SOCKS_PASS", strings.Repeat("p", 255))
+	if _, err := Load(); err != nil {
+		t.Fatalf("valid credentials rejected: %v", err)
 	}
 }

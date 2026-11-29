@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -86,8 +87,12 @@ func Load() (*Config, error) {
 	case ModeConsumer:
 	case ModeZeroTrust:
 		c.ZTTeam = strings.TrimSuffix(strings.TrimSpace(c.ZTTeam), ".cloudflareaccess.com")
-		if c.ZTTeam == "" {
+		switch {
+		case c.ZTTeam == "":
 			errs = append(errs, errors.New("ZT_TEAM is required when WARP_MODE=zerotrust"))
+		case !validTeam(c.ZTTeam):
+			// The service token is sent to https://<team>.cloudflareaccess.com.
+			errs = append(errs, fmt.Errorf("ZT_TEAM must be the team name only (letters, digits, '-', '_' or '.'), got %q", c.ZTTeam))
 		}
 		if c.ZTJWT == "" && (c.ZTClientID == "" || c.ZTClientSecret == "") {
 			errs = append(errs, errors.New("zerotrust needs ZT_CLIENT_ID and ZT_CLIENT_SECRET (or a one-off ZT_JWT)"))
@@ -137,7 +142,7 @@ func Load() (*Config, error) {
 
 	if v := env("WARP_DNS", ""); v != "" {
 		for _, s := range strings.Split(v, ",") {
-			a, err := netip.ParseAddr(strings.TrimSpace(s))
+			a, err := parseAddr(strings.TrimSpace(s))
 			if err != nil {
 				errs = append(errs, fmt.Errorf("WARP_DNS: %w", err))
 				continue
@@ -147,7 +152,7 @@ func Load() (*Config, error) {
 	}
 
 	if v := env("SOCKS_UDP_ADDR", ""); v != "" {
-		a, err := netip.ParseAddr(v)
+		a, err := parseAddr(v)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("SOCKS_UDP_ADDR: %w", err))
 		} else if !a.IsUnspecified() {
@@ -157,6 +162,9 @@ func Load() (*Config, error) {
 
 	if (c.SocksUser == "") != (c.SocksPass == "") {
 		errs = append(errs, errors.New("SOCKS_USER and SOCKS_PASS must be set together"))
+	}
+	if !validCredential(c.SocksUser) || !validCredential(c.SocksPass) {
+		errs = append(errs, errors.New("SOCKS_USER and SOCKS_PASS must be at most 255 bytes of UTF-8 without control characters"))
 	}
 
 	switch strings.ToLower(env("LOG_LEVEL", "info")) {
@@ -227,4 +235,43 @@ func intEnv(key string, def, lo, hi int) (int, error) {
 		return 0, fmt.Errorf("%s must be an integer in [%d, %d], got %q", key, lo, hi, v)
 	}
 	return n, nil
+}
+
+// parseAddr parses a plain IP address. Zones are rejected: netip accepts
+// any text after '%', and the address is copied into resolv.conf and the
+// hev config.
+func parseAddr(s string) (netip.Addr, error) {
+	a, err := netip.ParseAddr(s)
+	if err == nil && a.Zone() != "" {
+		err = fmt.Errorf("%q: zones are not supported", s)
+	}
+	return a, err
+}
+
+// validTeam reports whether s can only name a host below
+// cloudflareaccess.com when used as its subdomain.
+func validTeam(s string) bool {
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+		default:
+			return false
+		}
+	}
+	return s != ""
+}
+
+// validCredential reports whether s works as a SOCKS5 username or password:
+// RFC 1929 carries at most 255 bytes, and hev reads it from a YAML scalar,
+// which cannot hold control characters or invalid UTF-8.
+func validCredential(s string) bool {
+	if len(s) > 255 || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if (r < 0x20 && r != '\t') || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
