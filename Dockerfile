@@ -15,7 +15,7 @@ RUN git clone --filter=blob:none "$HEV_REPO" /src \
 RUN make -C /src -j"$(nproc)" ENABLE_STATIC=1 \
  && strip /src/bin/hev-socks5-server
 
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=dev
