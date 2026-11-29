@@ -3,6 +3,9 @@ package hev
 import (
 	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/quick"
@@ -82,5 +85,41 @@ func TestRenderUDPRangeProperty(t *testing.T) {
 	}
 	if err := quick.Check(f, nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Regression: a config left by a previous start is 0400; rewriting it must
+// not depend on bypassing file permissions, and the mode must stay 0400.
+func TestWriteConfigReplacesReadOnlyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "run", "hev.yml")
+	for _, content := range []string{"first", "second"} {
+		if err := WriteConfig(path, content, os.Getuid(), os.Getgid()); err != nil {
+			t.Fatalf("write %q: %v", content, err)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil || string(b) != content {
+			t.Fatalf("content = %q, %v; want %q", b, err, content)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o400 {
+			t.Fatalf("mode = %v, want 0400 (contains the SOCKS password)", fi.Mode().Perm())
+		}
+	}
+}
+
+// hev serves untrusted clients; it must not inherit our secrets.
+func TestChildEnvDropsSecrets(t *testing.T) {
+	t.Setenv("ZT_CLIENT_SECRET", "s3cret")
+	t.Setenv("SOCKS_PASS", "hunter2")
+	t.Setenv("TZ", "Asia/Tokyo")
+	env := childEnv()
+	if env == nil {
+		t.Fatal("nil environment would make exec inherit ours")
+	}
+	if !slices.Equal(env, []string{"TZ=Asia/Tokyo"}) {
+		t.Fatalf("env = %q, want only TZ", env)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -90,6 +91,12 @@ func WriteConfig(path, content string, uid, gid int) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
+	// Replace instead of truncating: a file left by a previous start is 0400
+	// and owned by the hev user, so reopening it for writing would depend on
+	// CAP_DAC_OVERRIDE and would keep whatever mode it has.
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	if err := os.WriteFile(path, []byte(content), 0o400); err != nil {
 		return err
 	}
@@ -141,6 +148,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 
 func (s *Supervisor) runOnce(ctx context.Context) error {
 	cmd := exec.Command(s.Bin, s.Config)
+	cmd.Env = childEnv()
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -168,4 +176,16 @@ func (s *Supervisor) runOnce(ctx context.Context) error {
 		}
 		return ctx.Err()
 	}
+}
+
+// childEnv is the environment hev runs with. It does not inherit ours: the
+// service token, JWT and license may be passed as environment variables, and
+// the unprivileged process that talks to SOCKS clients must not be able to
+// read them (/proc/self/environ). TZ is kept for its log timestamps.
+func childEnv() []string {
+	env := []string{} // non-nil: a nil Env means "inherit"
+	if tz, ok := os.LookupEnv("TZ"); ok {
+		env = append(env, "TZ="+tz)
+	}
+	return env
 }
