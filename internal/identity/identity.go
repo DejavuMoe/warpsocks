@@ -62,18 +62,36 @@ func (s *Store) Load() (*Identity, error) {
 
 // Save writes atomically with mode 0600.
 func (s *Store) Save(id *Identity) error {
-	if err := os.MkdirAll(filepath.Dir(s.Path), 0o700); err != nil {
+	dir := filepath.Dir(s.Path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(id, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := s.Path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	// CreateTemp always makes a new 0600 file, so a stale or planted
+	// temporary file can neither widen the mode nor redirect the write.
+	f, err := os.CreateTemp(dir, fileName+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.Path)
+	tmp := f.Name()
+	_, err = f.Write(b)
+	if err == nil {
+		// Flush before the rename: a crash must not leave an empty identity.
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, s.Path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+	}
+	return err
 }
 
 // Backup moves the current file aside (used when the source changes).

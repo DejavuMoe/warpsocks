@@ -31,8 +31,29 @@ func TestStoreRoundTrip(t *testing.T) {
 	if err != nil || got.DeviceID != "d" || got.Config.ClientID != "XRIH" || !got.CreatedAt.Equal(want.CreatedAt) {
 		t.Fatalf("got %+v err %v", got, err)
 	}
-	if _, err := os.Stat(s.Path + ".tmp"); !os.IsNotExist(err) {
-		t.Fatal("temporary file left behind")
+	if entries, _ := os.ReadDir(filepath.Dir(s.Path)); len(entries) != 1 {
+		t.Fatalf("temporary file left behind: %v", entries)
+	}
+}
+
+// Regression: the identity must end up 0600 whatever was there before,
+// including a leftover temporary file with a wider mode.
+func TestStoreSaveTightensMode(t *testing.T) {
+	s := NewStore(t.TempDir())
+	for _, p := range []string{s.Path, s.Path + ".tmp"} {
+		if err := os.WriteFile(p, []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Save(&Identity{DeviceID: "d"}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(s.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %v, want 0600", fi.Mode().Perm())
 	}
 }
 
