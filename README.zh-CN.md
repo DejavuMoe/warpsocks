@@ -11,19 +11,42 @@
 - 支持普通 WARP（无需账号）、WARP+ 和 Cloudflare Zero Trust（service token）
 - IPv4 和 IPv6 出口，纯 IPv4 主机也能获得 IPv6 出口
 - 内核 WireGuard + [hev-socks5-server](https://github.com/heiher/hev-socks5-server)，不使用官方客户端
-- distroless 镜像约 5 MB，空闲内存约 8 MiB
+- 镜像下载仅 5 MB，空闲内存 5 MiB；单 vCPU 下下载速度约为官方客户端的两倍
 - 只注册一次并持久保存身份，隧道异常时自动修复
 
 ## 工作原理
 
-```
-客户端 ──SOCKS5──▶ hev-socks5-server ──▶ wg0（内核 WireGuard）──▶ Cloudflare WARP ──▶ 互联网
-                   （uid 65532）          按 uid 策略路由
+```mermaid
+flowchart LR
+    client(["SOCKS5 客户端"]) -- "TCP · UDP" --> hev
+    subgraph ns["warpsocks 容器 · 独立网络命名空间"]
+        direction LR
+        hev["hev-socks5-server<br/>uid 65532"] -- "策略路由<br/>uid 65532 → 表 51820" --> wg0["wg0<br/>内核 WireGuard"]
+        ctl["warpsocks<br/>控制面 · root"] -. "netlink · nftables" .-> wg0
+        ctl -. "守护" .-> hev
+    end
+    wg0 -- "WireGuard over UDP" --> edge["Cloudflare WARP"] --> net(("互联网"))
+    ctl -- "注册 · 刷新<br/>HTTPS，走 main 表" --> api["Cloudflare API"]
 ```
 
 `warpsocks` 向 Cloudflare 注册设备，在容器的网络命名空间中配置 `wg0`，并把 SOCKS 服务器发出的所有流量
-（包括它的 DNS 查询）路由进隧道。容器内的其它流量和宿主机都不经过 WARP。看门狗每 30 秒探测一次隧道，
-必要时切换端点、重新注册被删除的设备，或重启容器。
+（包括它的 DNS 查询）路由进隧道。容器内的其它流量和宿主机都不经过 WARP。数据通路只有内核和 hev（均为 C），
+`warpsocks` 只负责配置和看护。
+
+```mermaid
+flowchart LR
+    start(["启动"]) --> id{"identity.json？"}
+    id -- "无" --> reg["注册设备<br/>普通 WARP · Zero Trust"] --> up
+    id -- "有" --> up["配置 wg0、路由、<br/>nftables、resolv.conf"]
+    up --> run["以 uid 65532 启动 hev"] --> probe{{"看门狗 · 每 30 秒<br/>握手 + 经 SOCKS CONNECT"}}
+    probe -- "健康" --> probe
+    probe -- "失败" --> repair
+    subgraph repair["修复 · 每次检查失败执行下一步"]
+        direction TB
+        s1["检查注册<br/>被删则重新注册"] --> s2["轮换端点<br/>4 个端口 × IPv4/IPv6"] --> s3["重新获取配置<br/>重建隧道"] --> s4(["退出<br/>由 Docker 重启"])
+    end
+    repair -. "已恢复" .-> probe
+```
 
 ## 环境要求
 
@@ -83,6 +106,18 @@ UDP 关联数。宿主机与容器的端口号必须相同。
    ZT_CLIENT_SECRET=<secret>
    ```
 
+```mermaid
+sequenceDiagram
+    participant W as warpsocks
+    participant A as team.cloudflareaccess.com
+    participant D as Cloudflare 设备 API
+    W->>A: GET /warp（携带 service token）
+    A-->>W: 302 com.cloudflare.warp://…?token=JWT
+    W->>D: POST /v0/reg（WireGuard 公钥 + JWT）
+    D-->>W: 设备 ID、地址、对端公钥、端点
+    Note over W: 写入 identity.json（0600），建立隧道
+```
+
 Device profile 中的设置（Split tunnels、Local domain fallback、Service mode）只对官方客户端生效，会被忽略；
 隧道协议保持 WireGuard 即可。Gateway 策略不是必需的，未配置时 trace 显示 `gateway=off`，属于正常现象。
 
@@ -123,14 +158,44 @@ docker exec warpsocks warpsocks unregister    # 在 Cloudflare 删除设备
 
 ## 性能
 
-在 1 vCPU / 2 GB 的 VPS（Debian 13，内核 6.12）上测得：
+与 [cmj2002/warp-docker](https://github.com/cmj2002/warp-docker)（官方 `warp-svc` + GOST）在同一台 1 vCPU VPS 上对比
+（Geekbench 5 单核约 400，2 GB 内存，Debian 13，内核 6.12，普通 WARP，LAX 节点），两个容器轮流运行。每项数据为 5 轮
+平均值，延迟为 50 次采样平均值。内存为容器 cgroup 用量（不含页缓存），与 `docker stats` 口径一致。
 
-| | 结果 |
-|---|---|
-| 单流下载 | 约 40 MB/s，与宿主机直连相当 |
-| 多流 | 受 CPU 限制，约 300–450 Mbit/s，开销在内核 WireGuard 加解密 |
-| 内存 | 空闲约 8 MiB；2000 个连接时 hev 约 9.5 MiB |
-| 自愈 | 端点被封或 Zero Trust 设备被删后约 1 分钟恢复 |
+```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#b8b8b8, #f38020"}}}}%%
+xychart-beta
+    title "内存 MiB（越低越好）· 橙色 warpsocks，灰色 warp-docker"
+    x-axis ["空闲", "4 路下载", "1000 个连接"]
+    y-axis "MiB" 0 --> 150
+    bar [78.2, 84.0, 145.0]
+    bar [5.1, 10.4, 23.3]
+```
+
+```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#f38020, #b8b8b8"}}}}%%
+xychart-beta
+    title "吞吐 MB/s（越高越好）· 橙色 warpsocks，灰色 warp-docker"
+    x-axis ["下载", "上传", "4 路并行下载"]
+    y-axis "MB/s" 0 --> 50
+    bar [43.7, 41.1, 32.7]
+    bar [22.6, 26.3, 17.3]
+```
+
+| | warpsocks | warp-docker |
+|---|---|---|
+| 镜像下载体积（amd64，压缩后） | **5.1 MB** | 386.4 MB |
+| 内存：空闲 / 4 路下载 / 1000 个连接 | **5.1 / 10.4 / 23.3 MiB** | 78.2 / 84.0 / 145.0 MiB |
+| 空闲 CPU | **0.24%** | 2.0% |
+| 单流下载 / 上传 | **43.7 / 41.1 MB/s** | 22.6 / 26.3 MB/s |
+| 4 路下载（宿主 CPU） | **32.7 MB/s**（84%） | 17.3 MB/s（81%） |
+| 经代理的 TLS 握手（直连 25 ms） | **33.9 ms** | 40.1 ms |
+| UDP DNS 往返（直连 1.7 ms） | **2.8 ms** | 无响应 |
+| 重启到恢复通行 | 3.8–24 秒，中位数 9.2 秒 | 13.1–13.6 秒 |
+
+同批测试中宿主机直连为 48–91 MB/s。单 vCPU 下瓶颈是内核 WireGuard 加解密，因此 4 路总和反而低于单流。warpsocks
+启动后 0.1 秒内即配置好隧道；若设备片刻前刚连过，Cloudflare 有时会扣住数据约 15 秒，这就是重启时间波动的来源。
+端点被封或 Zero Trust 设备被删除后，约 1 分钟恢复。
 
 ## 构建
 

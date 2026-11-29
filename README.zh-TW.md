@@ -11,19 +11,42 @@
 - 支援一般 WARP（無需帳號）、WARP+ 與 Cloudflare Zero Trust（service token）
 - IPv4 與 IPv6 出口，僅有 IPv4 的主機也能取得 IPv6 出口
 - 核心 WireGuard + [hev-socks5-server](https://github.com/heiher/hev-socks5-server)，不使用官方用戶端
-- distroless 映像檔約 5 MB，閒置記憶體約 8 MiB
+- 映像檔下載僅 5 MB，閒置記憶體 5 MiB；單 vCPU 下下載速度約為官方用戶端的兩倍
 - 只註冊一次並保存身分，通道異常時自動修復
 
 ## 運作方式
 
-```
-用戶端 ──SOCKS5──▶ hev-socks5-server ──▶ wg0（核心 WireGuard）──▶ Cloudflare WARP ──▶ 網際網路
-                   （uid 65532）          依 uid 策略路由
+```mermaid
+flowchart LR
+    client(["SOCKS5 用戶端"]) -- "TCP · UDP" --> hev
+    subgraph ns["warpsocks 容器 · 獨立網路命名空間"]
+        direction LR
+        hev["hev-socks5-server<br/>uid 65532"] -- "策略路由<br/>uid 65532 → 表 51820" --> wg0["wg0<br/>核心 WireGuard"]
+        ctl["warpsocks<br/>控制面 · root"] -. "netlink · nftables" .-> wg0
+        ctl -. "守護" .-> hev
+    end
+    wg0 -- "WireGuard over UDP" --> edge["Cloudflare WARP"] --> net(("網際網路"))
+    ctl -- "註冊 · 更新<br/>HTTPS，走 main 表" --> api["Cloudflare API"]
 ```
 
 `warpsocks` 向 Cloudflare 註冊裝置，在容器的網路命名空間中設定 `wg0`，並將 SOCKS 伺服器送出的所有流量
-（包含其 DNS 查詢）路由進通道。容器內的其他流量與主機皆不經過 WARP。看門狗每 30 秒探測一次通道，
-必要時切換端點、重新註冊被刪除的裝置，或重新啟動容器。
+（包含其 DNS 查詢）路由進通道。容器內的其他流量與主機皆不經過 WARP。資料路徑只有核心與 hev（皆為 C），
+`warpsocks` 只負責設定與看護。
+
+```mermaid
+flowchart LR
+    start(["啟動"]) --> id{"identity.json？"}
+    id -- "無" --> reg["註冊裝置<br/>一般 WARP · Zero Trust"] --> up
+    id -- "有" --> up["設定 wg0、路由、<br/>nftables、resolv.conf"]
+    up --> run["以 uid 65532 啟動 hev"] --> probe{{"看門狗 · 每 30 秒<br/>交握 + 經 SOCKS CONNECT"}}
+    probe -- "健康" --> probe
+    probe -- "失敗" --> repair
+    subgraph repair["修復 · 每次檢查失敗執行下一步"]
+        direction TB
+        s1["檢查註冊<br/>被刪則重新註冊"] --> s2["輪換端點<br/>4 個連接埠 × IPv4/IPv6"] --> s3["重新取得設定<br/>重建通道"] --> s4(["結束<br/>由 Docker 重新啟動"])
+    end
+    repair -. "已恢復" .-> probe
+```
 
 ## 環境需求
 
@@ -83,6 +106,18 @@ UDP 關聯數。主機與容器的連接埠號碼必須相同。
    ZT_CLIENT_SECRET=<secret>
    ```
 
+```mermaid
+sequenceDiagram
+    participant W as warpsocks
+    participant A as team.cloudflareaccess.com
+    participant D as Cloudflare 裝置 API
+    W->>A: GET /warp（攜帶 service token）
+    A-->>W: 302 com.cloudflare.warp://…?token=JWT
+    W->>D: POST /v0/reg（WireGuard 公鑰 + JWT）
+    D-->>W: 裝置 ID、位址、對端公鑰、端點
+    Note over W: 寫入 identity.json（0600），建立通道
+```
+
 Device profile 中的設定（Split tunnels、Local domain fallback、Service mode）僅對官方用戶端生效，會被忽略；
 通道協定維持 WireGuard 即可。Gateway 政策並非必要，未設定時 trace 顯示 `gateway=off`，屬正常現象。
 
@@ -123,14 +158,44 @@ docker exec warpsocks warpsocks unregister    # 在 Cloudflare 刪除裝置
 
 ## 效能
 
-於 1 vCPU / 2 GB 的 VPS（Debian 13，核心 6.12）測得：
+與 [cmj2002/warp-docker](https://github.com/cmj2002/warp-docker)（官方 `warp-svc` + GOST）在同一台 1 vCPU VPS 上比較
+（Geekbench 5 單核約 400，2 GB 記憶體，Debian 13，核心 6.12，一般 WARP，LAX 節點），兩個容器輪流執行。每項數據為 5 輪
+平均值，延遲為 50 次取樣平均值。記憶體為容器 cgroup 用量（不含頁快取），與 `docker stats` 口徑一致。
 
-| | 結果 |
-|---|---|
-| 單一串流下載 | 約 40 MB/s，與主機直連相當 |
-| 多串流 | 受 CPU 限制，約 300–450 Mbit/s，開銷在核心 WireGuard 加解密 |
-| 記憶體 | 閒置約 8 MiB；2000 個連線時 hev 約 9.5 MiB |
-| 自動修復 | 端點被封鎖或 Zero Trust 裝置被刪除後約 1 分鐘恢復 |
+```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#b8b8b8, #f38020"}}}}%%
+xychart-beta
+    title "記憶體 MiB（越低越好）· 橘色 warpsocks，灰色 warp-docker"
+    x-axis ["閒置", "4 路下載", "1000 個連線"]
+    y-axis "MiB" 0 --> 150
+    bar [78.2, 84.0, 145.0]
+    bar [5.1, 10.4, 23.3]
+```
+
+```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#f38020, #b8b8b8"}}}}%%
+xychart-beta
+    title "吞吐量 MB/s（越高越好）· 橘色 warpsocks，灰色 warp-docker"
+    x-axis ["下載", "上傳", "4 路並行下載"]
+    y-axis "MB/s" 0 --> 50
+    bar [43.7, 41.1, 32.7]
+    bar [22.6, 26.3, 17.3]
+```
+
+| | warpsocks | warp-docker |
+|---|---|---|
+| 映像檔下載大小（amd64，壓縮後） | **5.1 MB** | 386.4 MB |
+| 記憶體：閒置 / 4 路下載 / 1000 個連線 | **5.1 / 10.4 / 23.3 MiB** | 78.2 / 84.0 / 145.0 MiB |
+| 閒置 CPU | **0.24%** | 2.0% |
+| 單一串流下載 / 上傳 | **43.7 / 41.1 MB/s** | 22.6 / 26.3 MB/s |
+| 4 路下載（主機 CPU） | **32.7 MB/s**（84%） | 17.3 MB/s（81%） |
+| 經代理的 TLS 交握（直連 25 ms） | **33.9 ms** | 40.1 ms |
+| UDP DNS 往返（直連 1.7 ms） | **2.8 ms** | 無回應 |
+| 重新啟動到恢復通行 | 3.8–24 秒，中位數 9.2 秒 | 13.1–13.6 秒 |
+
+同批測試中主機直連為 48–91 MB/s。單 vCPU 下瓶頸在核心 WireGuard 加解密，因此 4 路總和反而低於單一串流。warpsocks
+啟動後 0.1 秒內即設定好通道；若裝置片刻前剛連線過，Cloudflare 有時會扣住資料約 15 秒，這就是重新啟動時間波動的來源。
+端點被封鎖或 Zero Trust 裝置被刪除後，約 1 分鐘恢復。
 
 ## 建置
 

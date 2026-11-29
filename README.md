@@ -11,20 +11,43 @@ A small container that turns [Cloudflare WARP](https://one.one.one.one/) into a 
 - Consumer WARP (no account), WARP+ and Cloudflare Zero Trust (service token)
 - IPv4 and IPv6 egress, even on an IPv4-only host
 - Kernel WireGuard + [hev-socks5-server](https://github.com/heiher/hev-socks5-server); no official client
-- ~5 MB distroless image, ~8 MiB memory at idle
+- 5 MB image download, 5 MiB memory at idle; about twice the download speed of the official client on one vCPU
 - Registers once and keeps the identity; repairs the tunnel on its own
 
 ## How it works
 
-```
-client ──SOCKS5──▶ hev-socks5-server ──▶ wg0 (kernel WireGuard) ──▶ Cloudflare WARP ──▶ internet
-                   (uid 65532)            policy routing by uid
+```mermaid
+flowchart LR
+    client(["SOCKS5 client"]) -- "TCP · UDP" --> hev
+    subgraph ns["warpsocks container · own network namespace"]
+        direction LR
+        hev["hev-socks5-server<br/>uid 65532"] -- "policy route<br/>uid 65532 → table 51820" --> wg0["wg0<br/>kernel WireGuard"]
+        ctl["warpsocks<br/>control plane · root"] -. "netlink · nftables" .-> wg0
+        ctl -. "supervise" .-> hev
+    end
+    wg0 -- "WireGuard over UDP" --> edge["Cloudflare WARP"] --> net(("Internet"))
+    ctl -- "register · refresh<br/>HTTPS, main table" --> api["Cloudflare API"]
 ```
 
 `warpsocks` registers a device with Cloudflare, configures `wg0` inside the container's network namespace and
 routes everything the SOCKS server sends (including its DNS lookups) through it. Nothing else in the container,
-and nothing on the host, is routed through WARP. A watchdog probes the tunnel every 30 seconds and switches
-endpoints, re-registers a deleted device, or restarts the container when needed.
+and nothing on the host, is routed through WARP. The data path is the kernel and hev, both written in C;
+`warpsocks` only sets it up and watches it.
+
+```mermaid
+flowchart LR
+    start(["start"]) --> id{"identity.json?"}
+    id -- "no" --> reg["register device<br/>consumer · Zero Trust"] --> up
+    id -- "yes" --> up["configure wg0, routes,<br/>nftables, resolv.conf"]
+    up --> run["start hev as uid 65532"] --> probe{{"watchdog · every 30 s<br/>handshake + CONNECT through SOCKS"}}
+    probe -- "healthy" --> probe
+    probe -- "failing" --> repair
+    subgraph repair["repair · next step on each failed check"]
+        direction TB
+        s1["check registration<br/>re-register if deleted"] --> s2["rotate endpoint<br/>4 ports × IPv4/IPv6"] --> s3["refetch config<br/>rebuild tunnel"] --> s4(["exit<br/>Docker restarts it"])
+    end
+    repair -. "recovered" .-> probe
+```
 
 ## Requirements
 
@@ -85,6 +108,18 @@ concurrent UDP associations per client. Host and container port numbers must be 
    ZT_CLIENT_SECRET=<secret>
    ```
 
+```mermaid
+sequenceDiagram
+    participant W as warpsocks
+    participant A as team.cloudflareaccess.com
+    participant D as Cloudflare device API
+    W->>A: GET /warp (service token headers)
+    A-->>W: 302 com.cloudflare.warp://…?token=JWT
+    W->>D: POST /v0/reg (WireGuard public key, JWT)
+    D-->>W: device id, addresses, peer key, endpoints
+    Note over W: identity.json (0600), tunnel up
+```
+
 Device profile settings (split tunnels, local domain fallback, service mode) apply to the official client only and
 are ignored. Keep the profile's tunnel protocol on WireGuard. Gateway policies are optional; without them the
 trace shows `gateway=off`, which is expected.
@@ -127,14 +162,46 @@ docker exec warpsocks warpsocks unregister    # delete the device at Cloudflare
 
 ## Performance
 
-Measured on a 1 vCPU / 2 GB VPS (Debian 13, kernel 6.12):
+Compared with [cmj2002/warp-docker](https://github.com/cmj2002/warp-docker) (official `warp-svc` + GOST) on the
+same 1 vCPU VPS (Geekbench 5 single-core ≈ 400, 2 GB RAM, Debian 13, kernel 6.12, consumer WARP via LAX), one
+container at a time. Each figure is the mean of 5 rounds; latency is the mean of 50 samples. Memory is the
+container's cgroup usage without page cache, as `docker stats` reports it.
 
-| | Result |
-|---|---|
-| Single-stream download | ~40 MB/s, on par with the host's direct connection |
-| Multi-stream | CPU-bound at roughly 300–450 Mbit/s, spent in kernel WireGuard crypto |
-| Memory | ~8 MiB at idle; ~9.5 MiB for hev with 2,000 open connections |
-| Recovery | blocked endpoint or deleted Zero Trust device: back in about 1 minute |
+```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#b8b8b8, #f38020"}}}}%%
+xychart-beta
+    title "Memory, MiB (lower is better) · orange: warpsocks, grey: warp-docker"
+    x-axis ["idle", "4 downloads", "1,000 connections"]
+    y-axis "MiB" 0 --> 150
+    bar [78.2, 84.0, 145.0]
+    bar [5.1, 10.4, 23.3]
+```
+
+```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#f38020, #b8b8b8"}}}}%%
+xychart-beta
+    title "Throughput, MB/s (higher is better) · orange: warpsocks, grey: warp-docker"
+    x-axis ["download", "upload", "4 parallel downloads"]
+    y-axis "MB/s" 0 --> 50
+    bar [43.7, 41.1, 32.7]
+    bar [22.6, 26.3, 17.3]
+```
+
+| | warpsocks | warp-docker |
+|---|---|---|
+| Image download (amd64, compressed) | **5.1 MB** | 386.4 MB |
+| Memory: idle / 4 downloads / 1,000 connections | **5.1 / 10.4 / 23.3 MiB** | 78.2 / 84.0 / 145.0 MiB |
+| CPU at idle | **0.24 %** | 2.0 % |
+| Download / upload, one stream | **43.7 / 41.1 MB/s** | 22.6 / 26.3 MB/s |
+| Download, 4 streams (host CPU) | **32.7 MB/s** (84 %) | 17.3 MB/s (81 %) |
+| TLS handshake through the proxy (direct: 25 ms) | **33.9 ms** | 40.1 ms |
+| UDP DNS round trip (direct: 1.7 ms) | **2.8 ms** | no reply |
+| Restart until traffic flows | 3.8–24 s, median 9.2 s | 13.1–13.6 s |
+
+The host's own connection measured 48–91 MB/s in the same runs. With one vCPU, kernel WireGuard crypto is the
+limit, so four streams get less than one. warpsocks configures the tunnel within 0.1 s of starting; when the device
+was connected moments before, Cloudflare sometimes holds back data for about 15 s, which is where the restart
+range comes from. After a blocked endpoint or a deleted Zero Trust device, traffic is back in about a minute.
 
 ## Building
 

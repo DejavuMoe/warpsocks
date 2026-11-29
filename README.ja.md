@@ -11,20 +11,42 @@
 - 通常の WARP（アカウント不要）、WARP+、Cloudflare Zero Trust（サービストークン）に対応
 - IPv4 / IPv6 の出口。IPv4 のみのホストでも IPv6 で接続可能
 - カーネル WireGuard + [hev-socks5-server](https://github.com/heiher/hev-socks5-server)。公式クライアントは不要
-- distroless イメージ約 5 MB、アイドル時のメモリ約 8 MiB
+- イメージのダウンロードは 5 MB、アイドル時のメモリは 5 MiB。1 vCPU で公式クライアントの約 2 倍のダウンロード速度
 - 登録は一度だけで ID を保持し、トンネルの障害は自動で修復
 
 ## 仕組み
 
-```
-クライアント ──SOCKS5──▶ hev-socks5-server ──▶ wg0（カーネル WireGuard）──▶ Cloudflare WARP ──▶ インターネット
-                         （uid 65532）          uid によるポリシールーティング
+```mermaid
+flowchart LR
+    client(["SOCKS5 クライアント"]) -- "TCP · UDP" --> hev
+    subgraph ns["warpsocks コンテナ · 独立したネットワーク名前空間"]
+        direction LR
+        hev["hev-socks5-server<br/>uid 65532"] -- "ポリシールーティング<br/>uid 65532 → テーブル 51820" --> wg0["wg0<br/>カーネル WireGuard"]
+        ctl["warpsocks<br/>コントロールプレーン · root"] -. "netlink · nftables" .-> wg0
+        ctl -. "監視" .-> hev
+    end
+    wg0 -- "WireGuard over UDP" --> edge["Cloudflare WARP"] --> net(("インターネット"))
+    ctl -- "登録 · 更新<br/>HTTPS、main テーブル" --> api["Cloudflare API"]
 ```
 
 `warpsocks` は Cloudflare にデバイスを登録し、コンテナのネットワーク名前空間に `wg0` を設定して、SOCKS サーバーが
 送信するすべてのトラフィック（DNS 問い合わせを含む）をトンネルに流します。コンテナ内のその他の通信やホストは
-WARP を経由しません。ウォッチドッグが 30 秒ごとにトンネルを検査し、必要に応じてエンドポイントの切り替え、
-削除されたデバイスの再登録、コンテナの再起動を行います。
+WARP を経由しません。データ経路はカーネルと hev（いずれも C）だけで、`warpsocks` は設定と監視のみを担います。
+
+```mermaid
+flowchart LR
+    start(["起動"]) --> id{"identity.json？"}
+    id -- "なし" --> reg["デバイスを登録<br/>通常の WARP · Zero Trust"] --> up
+    id -- "あり" --> up["wg0、経路、<br/>nftables、resolv.conf を設定"]
+    up --> run["hev を uid 65532 で起動"] --> probe{{"ウォッチドッグ · 30 秒ごと<br/>ハンドシェイク + SOCKS 経由の CONNECT"}}
+    probe -- "正常" --> probe
+    probe -- "失敗" --> repair
+    subgraph repair["修復 · 検査が失敗するたびに次の手順"]
+        direction TB
+        s1["登録を確認<br/>削除されていれば再登録"] --> s2["エンドポイント切り替え<br/>4 ポート × IPv4/IPv6"] --> s3["設定を再取得<br/>トンネルを再構築"] --> s4(["終了<br/>Docker が再起動"])
+    end
+    repair -. "復旧" .-> probe
+```
 
 ## 要件
 
@@ -85,6 +107,18 @@ UDP：各 UDP リレーポートは同じクライアント IP からの関連�
    ZT_CLIENT_SECRET=<secret>
    ```
 
+```mermaid
+sequenceDiagram
+    participant W as warpsocks
+    participant A as team.cloudflareaccess.com
+    participant D as Cloudflare デバイス API
+    W->>A: GET /warp（サービストークン付き）
+    A-->>W: 302 com.cloudflare.warp://…?token=JWT
+    W->>D: POST /v0/reg（WireGuard 公開鍵 + JWT）
+    D-->>W: デバイス ID、アドレス、ピア公開鍵、エンドポイント
+    Note over W: identity.json（0600）に保存し、トンネルを確立
+```
+
 デバイスプロファイルの設定（Split tunnels、Local domain fallback、Service mode）は公式クライアント専用のため
 無視されます。トンネルプロトコルは WireGuard のままにしてください。Gateway ポリシーは不要で、未設定時に
 trace が `gateway=off` を示すのは正常です。
@@ -127,14 +161,46 @@ docker exec warpsocks warpsocks unregister    # Cloudflare 上のデバイスを
 
 ## パフォーマンス
 
-1 vCPU / 2 GB の VPS（Debian 13、カーネル 6.12）での測定値：
+[cmj2002/warp-docker](https://github.com/cmj2002/warp-docker)（公式 `warp-svc` + GOST）と同じ 1 vCPU の VPS で比較しました
+（Geekbench 5 シングルコア約 400、メモリ 2 GB、Debian 13、カーネル 6.12、通常の WARP、LAX 経由）。コンテナは 1 つずつ実行し、
+各値は 5 回の平均、レイテンシは 50 サンプルの平均です。メモリはページキャッシュを除いたコンテナの cgroup 使用量で、
+`docker stats` と同じ基準です。
 
-| | 結果 |
-|---|---|
-| 単一ストリームのダウンロード | 約 40 MB/s。ホストの直接接続と同等 |
-| 複数ストリーム | CPU が上限となり約 300–450 Mbit/s。負荷はカーネル WireGuard の暗号処理 |
-| メモリ | アイドル時約 8 MiB。2,000 接続時の hev は約 9.5 MiB |
-| 自動修復 | エンドポイント遮断や Zero Trust デバイス削除から約 1 分で復旧 |
+```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#b8b8b8, #f38020"}}}}%%
+xychart-beta
+    title "メモリ MiB（低いほど良い）· オレンジ: warpsocks、グレー: warp-docker"
+    x-axis ["アイドル", "4 本ダウンロード", "1,000 接続"]
+    y-axis "MiB" 0 --> 150
+    bar [78.2, 84.0, 145.0]
+    bar [5.1, 10.4, 23.3]
+```
+
+```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#f38020, #b8b8b8"}}}}%%
+xychart-beta
+    title "スループット MB/s（高いほど良い）· オレンジ: warpsocks、グレー: warp-docker"
+    x-axis ["ダウンロード", "アップロード", "4 本並列ダウンロード"]
+    y-axis "MB/s" 0 --> 50
+    bar [43.7, 41.1, 32.7]
+    bar [22.6, 26.3, 17.3]
+```
+
+| | warpsocks | warp-docker |
+|---|---|---|
+| イメージのダウンロードサイズ（amd64、圧縮後） | **5.1 MB** | 386.4 MB |
+| メモリ：アイドル / 4 本ダウンロード / 1,000 接続 | **5.1 / 10.4 / 23.3 MiB** | 78.2 / 84.0 / 145.0 MiB |
+| アイドル時の CPU | **0.24 %** | 2.0 % |
+| 単一ストリームのダウンロード / アップロード | **43.7 / 41.1 MB/s** | 22.6 / 26.3 MB/s |
+| 4 ストリームのダウンロード（ホスト CPU） | **32.7 MB/s**（84 %） | 17.3 MB/s（81 %） |
+| プロキシ経由の TLS ハンドシェイク（直接: 25 ms） | **33.9 ms** | 40.1 ms |
+| UDP DNS 往復（直接: 1.7 ms） | **2.8 ms** | 応答なし |
+| 再起動から通信再開まで | 3.8–24 秒、中央値 9.2 秒 | 13.1–13.6 秒 |
+
+同じ測定でのホストの直接接続は 48–91 MB/s でした。1 vCPU ではカーネル WireGuard の暗号処理が上限となるため、4 本の
+合計は 1 本より低くなります。warpsocks は起動後 0.1 秒以内にトンネルを設定しますが、直前まで接続していたデバイスでは
+Cloudflare が 15 秒ほどデータを止めることがあり、これが再起動時間のばらつきの原因です。エンドポイントの遮断や
+Zero Trust デバイスの削除からは約 1 分で復旧します。
 
 ## ビルド
 
