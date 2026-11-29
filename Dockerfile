@@ -5,7 +5,7 @@
 ARG HEV_REPO=https://github.com/heiher/hev-socks5-server.git
 ARG HEV_COMMIT=78c89caf6e3df12169469d1c97fdbcf83f9c9056
 
-FROM alpine:3.22 AS hev
+FROM alpine:3.24 AS hev
 ARG HEV_REPO
 ARG HEV_COMMIT
 RUN apk add --no-cache build-base git linux-headers
@@ -15,7 +15,7 @@ RUN git clone --filter=blob:none "$HEV_REPO" /src \
 RUN make -C /src -j"$(nproc)" ENABLE_STATIC=1 \
  && strip /src/bin/hev-socks5-server
 
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=dev
