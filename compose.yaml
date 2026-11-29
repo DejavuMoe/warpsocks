@@ -3,8 +3,19 @@ services:
     image: ghcr.io/dejavumoe/warpsocks:latest
     container_name: warpsocks
     restart: unless-stopped
+    # NET_ADMIN: wg0, routes, nftables. CHOWN/SETUID/SETGID/KILL: run and
+    # stop hev as an unprivileged user. DAC_OVERRIDE: `diag` reads its config.
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
+      - CHOWN
+      - SETUID
+      - SETGID
+      - KILL
+      - DAC_OVERRIDE
+    security_opt:
+      - no-new-privileges:true
     sysctls:
       net.ipv6.conf.all.disable_ipv6: 0
       net.ipv6.conf.default.disable_ipv6: 0

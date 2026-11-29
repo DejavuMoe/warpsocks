@@ -39,7 +39,8 @@ COPY --from=hev /src/bin/hev-socks5-server /usr/local/bin/hev-socks5-server
 COPY --from=hev /src/LICENSE /usr/share/doc/hev-socks5-server/LICENSE
 COPY --from=build /out/warpsocks /usr/local/bin/warpsocks
 VOLUME ["/data"]
-HEALTHCHECK --interval=30s --timeout=30s --start-period=40s --retries=3 \
+# The watchdog already probes every 30 s; this end-to-end check only reports.
+HEALTHCHECK --interval=60s --timeout=30s --start-period=60s --start-interval=5s --retries=3 \
   CMD ["/usr/local/bin/warpsocks", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/warpsocks"]
 CMD ["run"]
