@@ -1,15 +1,14 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/netip"
 	"os"
-	"regexp"
 	"strconv"
 	"time"
 
@@ -19,6 +18,7 @@ import (
 
 	"github.com/DejavuMoe/warpsocks/internal/config"
 	"github.com/DejavuMoe/warpsocks/internal/health"
+	"github.com/DejavuMoe/warpsocks/internal/identity"
 	"github.com/DejavuMoe/warpsocks/internal/netsetup"
 )
 
@@ -83,8 +83,7 @@ func Healthcheck(ctx context.Context, cfg *config.Config, w io.Writer) error {
 
 // Status prints registration, tunnel and egress information.
 func Status(ctx context.Context, cfg *config.Config, w io.Writer) error {
-	mgr := NewManager(cfg, discardLogger())
-	id, err := mgr.Store.Load()
+	id, err := identity.NewStore(cfg.DataDir).Load()
 	if err != nil {
 		return err
 	}
@@ -140,7 +139,18 @@ func Status(ctx context.Context, cfg *config.Config, w io.Writer) error {
 	return nil
 }
 
-var passwordRE = regexp.MustCompile(`(?m)^(\s*password:).*$`)
+// maskPasswords hides the value of every "password:" line of a hev config.
+func maskPasswords(conf []byte) []byte {
+	out := make([]byte, 0, len(conf))
+	for line := range bytes.Lines(conf) {
+		if indent, _, ok := bytes.Cut(line, []byte("password:")); ok && len(bytes.TrimSpace(indent)) == 0 {
+			out = append(append(out, indent...), "password: '***'\n"...)
+			continue
+		}
+		out = append(out, line...)
+	}
+	return out
+}
 
 // Diag dumps the namespace state for troubleshooting (no shell in image).
 func Diag(w io.Writer) error {
@@ -209,14 +219,12 @@ func Diag(w io.Writer) error {
 	}
 	fmt.Fprintf(w, "== %s\n", hevConfigPath)
 	if b, err := os.ReadFile(hevConfigPath); err == nil {
-		_, _ = w.Write(passwordRE.ReplaceAll(b, []byte("$1 '***'")))
+		_, _ = w.Write(maskPasswords(b))
 	} else {
 		fmt.Fprintf(w, "error: %v\n", err)
 	}
 	return nil
 }
-
-func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 func human(n int64) string {
 	const unit = 1024
