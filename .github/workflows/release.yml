@@ -11,7 +11,7 @@ concurrency:
   group: release-${{ github.ref }}
 
 env:
-  IMAGE: ghcr.io/${{ github.repository_owner }}/warpsocks
+  IMAGE: ghcr.io/dejavumoe/warpsocks # image names must be lowercase
 
 jobs:
   # Each platform builds natively (no QEMU): the C build of hev-socks5-server
