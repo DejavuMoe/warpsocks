@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+    paths-ignore: ["**.md", "LICENSE", ".github/ISSUE_TEMPLATE/**"]
+  pull_request:
+    paths-ignore: ["**.md", "LICENSE", ".github/ISSUE_TEMPLATE/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+# The four jobs are independent and run side by side.
+jobs:
+  # Ubuntu 24.04's default gcc is 13; gcc-14 matches the compiler the code is
+  # validated with locally (Debian 13) and has the better -fanalyzer. Every
+  # header check and -fanalyzer run is its own make target, so -j uses every core.
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain (only what the runner image lacks)
+        run: |
+          missing=()
+          command -v gcc-14 >/dev/null || missing+=(gcc-14)
+          test -f /usr/include/openssl/ssl.h || missing+=(libssl-dev)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends "${missing[@]}"
+          fi
+      - run: make -j"$(nproc)" CC=gcc-14 check-headers analyze
+
+  # Every unit test suite under ASan + UBSan (LeakSanitizer included).
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain (only what the runner image lacks)
+        run: |
+          missing=()
+          command -v gcc-14 >/dev/null || missing+=(gcc-14)
+          test -f /usr/include/openssl/ssl.h || missing+=(libssl-dev)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends "${missing[@]}"
+          fi
+      - run: make -j"$(nproc)" CC=gcc-14 test REQUIRE_OPENSSL=1
+
+  # The netsetup "kernel_" tests against the real kernel: wg0, policy rules
+  # and routes, the atomic nf_tables batch and its UDP reserved-byte rewrite,
+  # NLM_F_DUMP_INTR retries and the fail-closed "prio 110 prohibit" guard.
+  # They run in a throw-away network namespace: an alpine:3.24 container with
+  # no network and only CAP_NET_ADMIN, like the image itself.
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Load kernel modules
+        run: |
+          sudo modprobe -a wireguard nf_tables
+          lsmod | grep -E '^(wireguard|nf_tables) '
+      - name: Build test-netsetup (musl, no sanitizers)
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src alpine:3.24 sh -ec '
+            apk add -q --no-cache build-base linux-headers
+            make -j"$(nproc)" SANITIZE=0 BUILD_DIR=build/kernel build/kernel/test-nosan/bin/test-netsetup'
+      - name: Run test-netsetup with WS_NETSETUP_LIVE=1
+        run: |
+          docker run --rm --network none --cap-add NET_ADMIN -e WS_NETSETUP_LIVE=1 \
+            -v "$PWD/build/kernel/test-nosan/bin:/t:ro" alpine:3.24 /t/test-netsetup
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: warpsocks:ci
+          build-args: VERSION=ci-${{ github.sha }}
+          cache-from: type=gha,scope=linux-amd64
+          cache-to: type=gha,scope=linux-amd64,mode=max
+      - name: Export binaries (reuses the build cache)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          target: export
+          build-args: VERSION=ci-${{ github.sha }}
+          outputs: type=local,dest=dist
+          cache-from: type=gha,scope=linux-amd64
+      - name: Binaries are static
+        run: |
+          for f in dist/warpsocks dist/hev-socks5-server; do
+            file "$f"
+            file "$f" | grep -Eq 'static(-pie|ally) linked' # Alpine's gcc links static-pie
+            if readelf -lW "$f" | grep -q 'program interpreter'; then
+              echo "::error file=$f::dynamically linked"
+              exit 1
+            fi
+          done
+      - name: Smoke test
+        run: |
+          test "$(docker run --rm warpsocks:ci version)" = "ci-${GITHUB_SHA}"
+          docker run --rm --entrypoint /usr/local/bin/hev-socks5-server warpsocks:ci 2>&1 | grep -q Version
+          rc=0; docker run --rm -e WARP_MODE=bogus warpsocks:ci run || rc=$?
+          test "$rc" -eq 2 # invalid configuration exits with 2
+      - name: Image size
+        run: |
+          size=$(docker image inspect warpsocks:ci --format '{{.Size}}')
+          gz=$(docker save warpsocks:ci | gzip -c | wc -c)
+          echo "uncompressed: $size bytes ($((size / 1024)) KiB)"
+          echo "gzip:         $gz bytes ($((gz / 1024)) KiB)"
+          echo "image size: $((size / 1024)) KiB uncompressed, $((gz / 1024)) KiB gzip" >> "$GITHUB_STEP_SUMMARY"

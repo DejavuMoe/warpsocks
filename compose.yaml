@@ -1,0 +1,42 @@
+services:
+  warpsocks:
+    image: ghcr.io/dejavumoe/warpsocks:latest
+    container_name: warpsocks
+    restart: unless-stopped
+    # NET_ADMIN: wg0, routes, nftables. CHOWN/SETUID/SETGID/KILL: run and
+    # stop hev as an unprivileged user. DAC_OVERRIDE: `diag` reads its config.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - CHOWN
+      - SETUID
+      - SETGID
+      - KILL
+      - DAC_OVERRIDE
+    security_opt:
+      - no-new-privileges:true
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 0
+      net.ipv6.conf.default.disable_ipv6: 0
+    volumes:
+      - ./data:/data
+    # BIND_IP decides who can reach the proxy: 127.0.0.1 (this host only,
+    # default), a tailnet IP, or a public IP (set SOCKS_USER/SOCKS_PASS).
+    # Host and container ports must match: the UDP relay port is announced
+    # to clients as-is.
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${SOCKS_PORT:-1080}:${SOCKS_PORT:-1080}/tcp"
+      - "${BIND_IP:-127.0.0.1}:${SOCKS_PORT:-1080}-${UDP_PORT_LAST:-1111}:${SOCKS_PORT:-1080}-${UDP_PORT_LAST:-1111}/udp"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      SOCKS_PORT: ${SOCKS_PORT:-1080}
+      UDP_PORT_COUNT: ${UDP_PORT_COUNT:-32}
+      SOCKS_UDP_ADDR: ${BIND_IP:-127.0.0.1}
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
