@@ -11,7 +11,7 @@ A small container that turns [Cloudflare WARP](https://one.one.one.one/) into a 
 - Consumer WARP (no account), WARP+ and Cloudflare Zero Trust (service token)
 - IPv4 and IPv6 egress, even on an IPv4-only host
 - Kernel WireGuard + [hev-socks5-server](https://github.com/heiher/hev-socks5-server); no official client
-- 5 MB image download, 5 MiB memory at idle; about twice the download speed of the official client on one vCPU
+- ~3.3 MB image download, ~2 MiB memory at idle; about twice the download speed of the official client on one vCPU
 - Registers once and keeps the identity; repairs the tunnel on its own
 
 ## How it works
@@ -31,8 +31,10 @@ flowchart LR
 
 `warpsocks` registers a device with Cloudflare, configures `wg0` inside the container's network namespace and
 routes everything the SOCKS server sends (including its DNS lookups) through it. Nothing else in the container,
-and nothing on the host, is routed through WARP. The data path is the kernel and hev, both written in C;
-`warpsocks` only sets it up and watches it.
+and nothing on the host, is routed through WARP. The data path is the kernel and hev; `warpsocks` only sets it up
+and watches it. The control plane, hev and kernel WireGuard are all C: static musl binaries, no Go runtime.
+nftables rules are replaced atomically, and a fail-closed UID policy rule stays in place while the tunnel is
+rebuilt, so the SOCKS server never falls back to the main routing table.
 
 ```mermaid
 flowchart LR
@@ -163,7 +165,7 @@ docker exec warpsocks warpsocks unregister    # delete the device at Cloudflare
 ## Performance
 
 Compared with [cmj2002/warp-docker](https://github.com/cmj2002/warp-docker) (official `warp-svc` + GOST) on the
-same 1 vCPU VPS (Geekbench 5 single-core ≈ 400, 2 GB RAM, Debian 13, kernel 6.12, consumer WARP via LAX), one
+same 1 vCPU VPS (warpsocks v0.1.x; Geekbench 5 single-core ≈ 400, 2 GB RAM, Debian 13, kernel 6.12, consumer WARP via LAX), one
 container at a time. Each figure is the mean of 5 rounds; latency is the mean of 50 samples. Memory is the
 container's cgroup usage without page cache, as `docker stats` reports it.
 
@@ -203,14 +205,19 @@ limit, so four streams get less than one. warpsocks configures the tunnel within
 was connected moments before, Cloudflare sometimes holds back data for about 15 s, which is where the restart
 range comes from. After a blocked endpoint or a deleted Zero Trust device, traffic is back in about a minute.
 
+Since v0.2.0, the C11 control-plane rewrite further reduces the amd64 compressed image download to 3.3 MB and idle
+memory to about 2 MiB, with the same kernel WireGuard + hev data path and a drop-in compatible configuration and
+identity.
+
 ## Building
 
 ```sh
 docker build -t warpsocks .
-go test -race ./...
+make test
 ```
 
-Release archives contain the static `warpsocks` and `hev-socks5-server` binaries for running outside Docker
+`make test` runs all C11 unit tests with ASan + UBSan and needs `gcc`, `make` and the OpenSSL development headers;
+`make static` builds the static binary. Release archives contain the static `warpsocks` and `hev-socks5-server` binaries for running outside Docker
 (root or `CAP_NET_ADMIN` required).
 
 ## Acknowledgements

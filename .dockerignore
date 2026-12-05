@@ -1,7 +1,7 @@
+# Allowlist: the image build needs only the C sources. Everything else
+# (.git, .env, build/, docs/, tests/, README*.md, .github/)
+# stays out of the build context.
 *
-!go.mod
-!go.sum
-!cmd/
-!internal/
-**/*_test.go
-internal/cfapi/cfapitest/
+!Makefile
+!include/
+!src/

@@ -14,6 +14,24 @@ env:
   IMAGE: ghcr.io/dejavumoe/warpsocks # image names must be lowercase
 
 jobs:
+  # The CI gates once more, on the tagged commit, side by side with the
+  # builds: it adds no wall-clock time, and publish waits for both.
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain (only what the runner image lacks)
+        run: |
+          missing=()
+          command -v gcc-14 >/dev/null || missing+=(gcc-14)
+          test -f /usr/include/openssl/ssl.h || missing+=(libssl-dev)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends "${missing[@]}"
+          fi
+      - run: make -j"$(nproc)" CC=gcc-14 check-headers analyze test REQUIRE_OPENSSL=1
+
   # Each platform builds natively (no QEMU): the C build of hev-socks5-server
   # is the slow part and emulation makes it several times slower.
   build:
@@ -63,6 +81,13 @@ jobs:
           build-args: VERSION=${{ github.ref_name }}
           outputs: type=local,dest=dist
           cache-from: type=gha,scope=linux-${{ matrix.arch }}
+      # The runner has the target architecture, so the static binaries run as they are.
+      - name: Smoke test (native ${{ matrix.arch }})
+        run: |
+          test "$(./dist/warpsocks version)" = "${GITHUB_REF_NAME}"
+          ./dist/hev-socks5-server 2>&1 | grep -q Version
+          rc=0; WARP_MODE=bogus ./dist/warpsocks run || rc=$?
+          test "$rc" -eq 2 # invalid configuration exits with 2
       - name: Package
         run: |
           name="warpsocks_${GITHUB_REF_NAME}_linux_${{ matrix.arch }}"
@@ -80,7 +105,7 @@ jobs:
           retention-days: 1
 
   publish:
-    needs: build
+    needs: [verify, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -109,6 +134,8 @@ jobs:
       - name: Create multi-arch manifest
         working-directory: digests
         run: |
+          # The two substitutions expand to several arguments on purpose.
+          # shellcheck disable=SC2046
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf '${{ env.IMAGE }}@sha256:%s ' *)

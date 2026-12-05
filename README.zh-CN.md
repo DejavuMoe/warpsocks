@@ -11,7 +11,7 @@
 - 支持普通 WARP（无需账号）、WARP+ 和 Cloudflare Zero Trust（service token）
 - IPv4 和 IPv6 出口，纯 IPv4 主机也能获得 IPv6 出口
 - 内核 WireGuard + [hev-socks5-server](https://github.com/heiher/hev-socks5-server)，不使用官方客户端
-- 镜像下载仅 5 MB，空闲内存 5 MiB；单 vCPU 下下载速度约为官方客户端的两倍
+- 镜像下载约 3.3 MB，空闲内存约 2 MiB；单 vCPU 下下载速度约为官方客户端的两倍
 - 只注册一次并持久保存身份，隧道异常时自动修复
 
 ## 工作原理
@@ -30,8 +30,9 @@ flowchart LR
 ```
 
 `warpsocks` 向 Cloudflare 注册设备，在容器的网络命名空间中配置 `wg0`，并把 SOCKS 服务器发出的所有流量
-（包括它的 DNS 查询）路由进隧道。容器内的其它流量和宿主机都不经过 WARP。数据通路只有内核和 hev（均为 C），
-`warpsocks` 只负责配置和看护。
+（包括它的 DNS 查询）路由进隧道。容器内的其它流量和宿主机都不经过 WARP。数据通路只有内核和 hev，`warpsocks`
+只负责配置和看护。控制面、hev 与内核 WireGuard 均为 C：静态 musl 二进制，无 Go 运行时。nftables 规则原子替换，
+重建隧道期间保留 fail-closed 的 UID 策略规则，SOCKS 服务器不会回落到 main 路由表。
 
 ```mermaid
 flowchart LR
@@ -159,7 +160,7 @@ docker exec warpsocks warpsocks unregister    # 在 Cloudflare 删除设备
 ## 性能
 
 与 [cmj2002/warp-docker](https://github.com/cmj2002/warp-docker)（官方 `warp-svc` + GOST）在同一台 1 vCPU VPS 上对比
-（Geekbench 5 单核约 400，2 GB 内存，Debian 13，内核 6.12，普通 WARP，LAX 节点），两个容器轮流运行。每项数据为 5 轮
+（warpsocks v0.1.x；Geekbench 5 单核约 400，2 GB 内存，Debian 13，内核 6.12，普通 WARP，LAX 节点），两个容器轮流运行。每项数据为 5 轮
 平均值，延迟为 50 次采样平均值。内存为容器 cgroup 用量（不含页缓存），与 `docker stats` 口径一致。
 
 ```mermaid
@@ -197,13 +198,17 @@ xychart-beta
 启动后 0.1 秒内即配置好隧道；若设备片刻前刚连过，Cloudflare 有时会扣住数据约 15 秒，这就是重启时间波动的来源。
 端点被封或 Zero Trust 设备被删除后，约 1 分钟恢复。
 
+自 v0.2.0 起，C11 控制面重写将 amd64 压缩镜像下载进一步降至 3.3 MB，空闲内存降至约 2 MiB，数据通路仍是同样的内核
+WireGuard + hev，配置与身份文件可直接沿用。
+
 ## 构建
 
 ```sh
 docker build -t warpsocks .
-go test -race ./...
+make test
 ```
 
+`make test` 以 ASan + UBSan 运行全部 C11 单元测试，需要 `gcc`、`make` 和 OpenSSL 开发头文件；`make static` 构建静态二进制。
 发布包中包含静态的 `warpsocks` 与 `hev-socks5-server` 二进制，可在 Docker 之外运行（需要 root 或 `CAP_NET_ADMIN`）。
 
 ## 致谢

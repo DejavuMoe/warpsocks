@@ -15,18 +15,20 @@ RUN git clone --filter=blob:none "$HEV_REPO" /src \
 RUN make -C /src -j"$(nproc)" ENABLE_STATIC=1 \
  && strip /src/bin/hev-socks5-server
 
-FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
-ARG TARGETOS
-ARG TARGETARCH
-ARG VERSION=dev
+# warpsocks itself: C11, linked statically against musl and OpenSSL. Like the
+# hev stage it builds natively for each target platform (release.yml uses
+# native amd64 and arm64 runners, no emulation).
+FROM alpine:3.24 AS build
+RUN apk add --no-cache build-base linux-headers openssl-dev openssl-libs-static
 WORKDIR /src
-COPY go.mod go.sum ./
-RUN --mount=type=cache,target=/go/pkg/mod go mod download
-COPY cmd ./cmd
-COPY internal ./internal
-RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/warpsocks ./cmd/warpsocks
+COPY Makefile ./
+COPY include ./include
+COPY src ./src
+# Declared only now: a new VERSION (every tag or commit) then rebuilds just
+# the make step, never the apk layer above it.
+ARG VERSION=dev
+RUN make -j"$(nproc)" static VERSION="$VERSION" BUILD_DIR=/out \
+ && cp /out/warpsocks-static /out/warpsocks
 
 # Binaries only, for release archives: docker buildx build --target export -o dist .
 FROM scratch AS export

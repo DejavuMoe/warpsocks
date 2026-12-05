@@ -24,4 +24,7 @@ hev-socks5-server build. Issues in Cloudflare WARP itself should be reported to 
   and restrict access with a `forward` firewall rule (host `input` rules do not apply to Docker-published ports).
 - `data/identity.json` contains the WireGuard private key and API token. It is written with mode `0600`;
   keep the directory private.
-- The SOCKS server runs as an unprivileged user (uid 65532); only the control process holds `NET_ADMIN`.
+- The SOCKS server runs as an unprivileged user (uid 65532) with a minimal, isolated environment, so secrets in
+  warpsocks' own environment are not inherited; only the control process holds `NET_ADMIN`.
+- A fail-closed UID policy rule keeps that uid from using the main routing table while the tunnel is rebuilt, and
+  secrets held in memory are zeroized after use.

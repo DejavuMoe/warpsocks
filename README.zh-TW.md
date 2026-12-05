@@ -11,7 +11,7 @@
 - 支援一般 WARP（無需帳號）、WARP+ 與 Cloudflare Zero Trust（service token）
 - IPv4 與 IPv6 出口，僅有 IPv4 的主機也能取得 IPv6 出口
 - 核心 WireGuard + [hev-socks5-server](https://github.com/heiher/hev-socks5-server)，不使用官方用戶端
-- 映像檔下載僅 5 MB，閒置記憶體 5 MiB；單 vCPU 下下載速度約為官方用戶端的兩倍
+- 映像檔下載約 3.3 MB，閒置記憶體約 2 MiB；單 vCPU 下下載速度約為官方用戶端的兩倍
 - 只註冊一次並保存身分，通道異常時自動修復
 
 ## 運作方式
@@ -30,8 +30,9 @@ flowchart LR
 ```
 
 `warpsocks` 向 Cloudflare 註冊裝置，在容器的網路命名空間中設定 `wg0`，並將 SOCKS 伺服器送出的所有流量
-（包含其 DNS 查詢）路由進通道。容器內的其他流量與主機皆不經過 WARP。資料路徑只有核心與 hev（皆為 C），
-`warpsocks` 只負責設定與看護。
+（包含其 DNS 查詢）路由進通道。容器內的其他流量與主機皆不經過 WARP。資料路徑只有核心與 hev，`warpsocks`
+只負責設定與看護。控制面、hev 與核心 WireGuard 皆為 C：靜態 musl 執行檔，無 Go 執行環境。nftables 規則以原子方式替換，
+重建通道期間保留 fail-closed 的 UID 策略規則，SOCKS 伺服器不會退回 main 路由表。
 
 ```mermaid
 flowchart LR
@@ -159,7 +160,7 @@ docker exec warpsocks warpsocks unregister    # 在 Cloudflare 刪除裝置
 ## 效能
 
 與 [cmj2002/warp-docker](https://github.com/cmj2002/warp-docker)（官方 `warp-svc` + GOST）在同一台 1 vCPU VPS 上比較
-（Geekbench 5 單核約 400，2 GB 記憶體，Debian 13，核心 6.12，一般 WARP，LAX 節點），兩個容器輪流執行。每項數據為 5 輪
+（warpsocks v0.1.x；Geekbench 5 單核約 400，2 GB 記憶體，Debian 13，核心 6.12，一般 WARP，LAX 節點），兩個容器輪流執行。每項數據為 5 輪
 平均值，延遲為 50 次取樣平均值。記憶體為容器 cgroup 用量（不含頁快取），與 `docker stats` 口徑一致。
 
 ```mermaid
@@ -197,13 +198,17 @@ xychart-beta
 啟動後 0.1 秒內即設定好通道；若裝置片刻前剛連線過，Cloudflare 有時會扣住資料約 15 秒，這就是重新啟動時間波動的來源。
 端點被封鎖或 Zero Trust 裝置被刪除後，約 1 分鐘恢復。
 
+自 v0.2.0 起，C11 控制面重寫將 amd64 壓縮映像檔下載進一步降至 3.3 MB，閒置記憶體降至約 2 MiB，資料路徑仍是相同的核心
+WireGuard + hev，設定與身分檔可直接沿用。
+
 ## 建置
 
 ```sh
 docker build -t warpsocks .
-go test -race ./...
+make test
 ```
 
+`make test` 以 ASan + UBSan 執行全部 C11 單元測試，需要 `gcc`、`make` 與 OpenSSL 開發標頭檔；`make static` 建置靜態執行檔。
 發布檔中包含靜態的 `warpsocks` 與 `hev-socks5-server` 執行檔，可於 Docker 之外執行（需要 root 或 `CAP_NET_ADMIN`）。
 
 ## 致謝

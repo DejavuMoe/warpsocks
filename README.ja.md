@@ -11,7 +11,7 @@
 - 通常の WARP（アカウント不要）、WARP+、Cloudflare Zero Trust（サービストークン）に対応
 - IPv4 / IPv6 の出口。IPv4 のみのホストでも IPv6 で接続可能
 - カーネル WireGuard + [hev-socks5-server](https://github.com/heiher/hev-socks5-server)。公式クライアントは不要
-- イメージのダウンロードは 5 MB、アイドル時のメモリは 5 MiB。1 vCPU で公式クライアントの約 2 倍のダウンロード速度
+- イメージのダウンロードは約 3.3 MB、アイドル時のメモリは約 2 MiB。1 vCPU で公式クライアントの約 2 倍のダウンロード速度
 - 登録は一度だけで ID を保持し、トンネルの障害は自動で修復
 
 ## 仕組み
@@ -31,7 +31,10 @@ flowchart LR
 
 `warpsocks` は Cloudflare にデバイスを登録し、コンテナのネットワーク名前空間に `wg0` を設定して、SOCKS サーバーが
 送信するすべてのトラフィック（DNS 問い合わせを含む）をトンネルに流します。コンテナ内のその他の通信やホストは
-WARP を経由しません。データ経路はカーネルと hev（いずれも C）だけで、`warpsocks` は設定と監視のみを担います。
+WARP を経由しません。データ経路はカーネルと hev だけで、`warpsocks` は設定と監視のみを担います。
+コントロールプレーン、hev、カーネル WireGuard はいずれも C で、静的リンクの musl バイナリのため Go ランタイムは不要です。
+nftables のルールはアトミックに置き換えられ、トンネルの再構築中も fail-closed の UID ポリシールールが残るため、
+SOCKS サーバーが main ルーティングテーブルに迂回することはありません。
 
 ```mermaid
 flowchart LR
@@ -162,7 +165,7 @@ docker exec warpsocks warpsocks unregister    # Cloudflare 上のデバイスを
 ## パフォーマンス
 
 [cmj2002/warp-docker](https://github.com/cmj2002/warp-docker)（公式 `warp-svc` + GOST）と同じ 1 vCPU の VPS で比較しました
-（Geekbench 5 シングルコア約 400、メモリ 2 GB、Debian 13、カーネル 6.12、通常の WARP、LAX 経由）。コンテナは 1 つずつ実行し、
+（warpsocks v0.1.x、Geekbench 5 シングルコア約 400、メモリ 2 GB、Debian 13、カーネル 6.12、通常の WARP、LAX 経由）。コンテナは 1 つずつ実行し、
 各値は 5 回の平均、レイテンシは 50 サンプルの平均です。メモリはページキャッシュを除いたコンテナの cgroup 使用量で、
 `docker stats` と同じ基準です。
 
@@ -202,14 +205,18 @@ xychart-beta
 Cloudflare が 15 秒ほどデータを止めることがあり、これが再起動時間のばらつきの原因です。エンドポイントの遮断や
 Zero Trust デバイスの削除からは約 1 分で復旧します。
 
+v0.2.0 以降は C11 によるコントロールプレーンの書き直しにより、amd64 の圧縮イメージのダウンロードは 3.3 MB、アイドル時の
+メモリは約 2 MiB にさらに小さくなりました。データ経路は同じカーネル WireGuard + hev のままで、設定と ID はそのまま使えます。
+
 ## ビルド
 
 ```sh
 docker build -t warpsocks .
-go test -race ./...
+make test
 ```
 
-リリースアーカイブには静的リンクされた `warpsocks` と `hev-socks5-server` が含まれ、Docker 外でも実行できます
+`make test` は ASan + UBSan で C11 の単体テストをすべて実行します。`gcc`、`make`、OpenSSL の開発ヘッダーが必要です。
+`make static` は静的バイナリをビルドします。リリースアーカイブには静的リンクされた `warpsocks` と `hev-socks5-server` が含まれ、Docker 外でも実行できます
 （root または `CAP_NET_ADMIN` が必要）。
 
 ## 謝辞

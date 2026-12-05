@@ -1,0 +1,189 @@
+/*
+ * ws_app.h - wires configuration, registration, networking, the SOCKS
+ * server and the watchdog together, and implements the CLI commands.
+ *
+ * Port of the Go version's cmd/warpsocks/main.go and internal/app.
+ *
+ *   src/app_util.c  ws_mask_passwords, ws_short_err: pure, unit-tested
+ *                   without the other modules.
+ *   src/app.c       ws_app_run and the watchdog loop.
+ *   src/app_cli.c   healthcheck, status, register, license, unregister, diag.
+ *   src/main.c      ws_app_main(argc, argv) only.
+ *
+ * The command line, the text each command prints and the exit status are
+ * part of the Docker image interface and must not change.
+ */
+#ifndef WS_APP_H
+#define WS_APP_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+
+#include "ws_config.h"
+#include "ws_util.h"
+
+#ifndef WARPSOCKS_VERSION
+#define WARPSOCKS_VERSION "dev" /* the Makefile passes -DWARPSOCKS_VERSION="$(VERSION)" */
+#endif
+
+#define WS_HEV_CONFIG_PATH "/run/warpsocks/hev.yml"
+#define WS_REFRESH_INTERVAL_SEC (6 * 3600)
+
+/* Exit status. */
+#define WS_EXIT_OK 0
+#define WS_EXIT_ERROR 1
+#define WS_EXIT_CONFIG 2 /* invalid configuration or unknown command */
+
+/* Overall time limits of the one-shot commands. */
+#define WS_REGISTER_TIMEOUT_SEC 120
+#define WS_LICENSE_TIMEOUT_SEC 60
+#define WS_UNREGISTER_TIMEOUT_SEC 60
+#define WS_HEALTHCHECK_TIMEOUT_SEC 25
+#define WS_STATUS_TIMEOUT_SEC 20
+#define WS_REFRESH_TIMEOUT_SEC 120
+
+/* Watchdog probe targets (TCP connect through SOCKS) and healthcheck resolvers. */
+#define WS_PROBE_TARGET_V4 "1.1.1.1"
+#define WS_PROBE_TARGET_V6 "2606:4700:4700::1111"
+#define WS_PROBE_TARGET_PORT 443
+#define WS_HEALTHCHECK_TRACE_HOST "www.cloudflare.com"
+
+/* Printed by `warpsocks help` and after "unknown command". */
+#define WS_USAGE_TEXT \
+    "warpsocks - Cloudflare WARP as a SOCKS5 proxy\n" \
+    "\n" \
+    "Usage: warpsocks <command>\n" \
+    "\n" \
+    "Commands:\n" \
+    "  run            start the service (default)\n" \
+    "  healthcheck    end-to-end check: handshake, TCP and UDP through SOCKS5\n" \
+    "  status         registration, tunnel and egress (IPv4/IPv6) details\n" \
+    "  register       register now if no identity exists (does not touch the network)\n" \
+    "  license <key>  bind a WARP+ license (consumer)\n" \
+    "  unregister     delete the registration at Cloudflare and locally\n" \
+    "  diag           dump links, rules, routes, nftables, wg and hev config\n" \
+    "  version        print the version\n" \
+    "\n" \
+    "Configuration is read from environment variables.\n" \
+    "See https://github.com/DejavuMoe/warpsocks\n"
+
+/*
+ * The whole program (Go: run(os.Args[1:])); main() returns its result.
+ *
+ *   (none), run     load config, run the service
+ *   -h --help help  print WS_USAGE_TEXT to stdout, exit 0
+ *   version --version  print WARPSOCKS_VERSION and a newline, exit 0
+ *   diag            ws_app_diag(stdout) - works without a valid configuration
+ *   healthcheck status register license unregister
+ *   anything else   "unknown command \"<cmd>\"\n\n" + usage on stderr, exit 2
+ *
+ * Except for help, version and diag, the configuration is loaded first; on
+ * failure "configuration error:\n<errors>\n" goes to stderr and the exit
+ * status is 2. The log level is then set, SIGINT and SIGTERM are routed to
+ * a ws_stop_t and SIGPIPE is ignored.
+ *
+ *   run          logs "starting warpsocks" version=... mode=...; a fatal
+ *                error is logged as "fatal" err=... and exits 1; a
+ *                shutdown by signal exits 0
+ *   healthcheck  failure prints "unhealthy: <error>" to stderr, exit 1
+ *   others       failure prints "error: <error>" to stderr, exit 1
+ *   license      without a key: "error: usage: warpsocks license <key>", exit 1
+ */
+int ws_app_main(int argc, char **argv);
+
+/*
+ * Starts the service and blocks until the stop token is triggered or a
+ * fatal error occurs (Go: app.Run). Returns WS_OK after a requested
+ * shutdown and WS_ERR with the reason otherwise.
+ *
+ * Sequence: warn when SOCKS5 authentication is disabled; obtain the
+ * identity, retrying forever with backoff (30 s doubling up to 30 min, at
+ * least 10 min after a rate limit); open ws_net and derive the parameters
+ * (keys, addresses, egress families, reserved bytes, local addresses, DNS,
+ * endpoint candidates); apply; render and write the hev config to
+ * WS_HEV_CONFIG_PATH; log "SOCKS5 ready"; then run the hev supervisor and
+ * the watchdog loop concurrently until one of them ends or stop is
+ * triggered. The tunnel is torn down on the way out.
+ *
+ * Watchdog loop: every WS_CHECK_INTERVAL_SEC read the wg0 statistics and
+ * call ws_monitor_check with a probe that connects to WS_PROBE_TARGET_V4
+ * (WS_PROBE_TARGET_V6 for WARP_EGRESS=ipv6) port 443 through the SOCKS
+ * server within WS_PROBE_TIMEOUT_SEC. On UNHEALTHY run the next repair
+ * step; when the registration check changed nothing, run the following
+ * step at once. Every WS_REFRESH_INTERVAL_SEC refresh the registration and
+ * rebuild the tunnel if its config changed. WS_STEP_EXIT ends the loop
+ * with "tunnel cannot be repaired; exiting so the container restarts".
+ */
+int ws_app_run(const ws_config_t *cfg, const ws_stop_t *stop, char *err, size_t err_cap);
+
+/*
+ * `healthcheck`: handshake no older than WS_HANDSHAKE_MAX_AGE_SEC ("wg0:
+ * no recent handshake (last <time>)"), a trace of
+ * WS_HEALTHCHECK_TRACE_HOST through SOCKS that shows WARP ("tcp via
+ * socks: ..."), and a DNS query to 1.1.1.1:53 ([2606:4700:4700::1111]:53
+ * for WARP_EGRESS=ipv6) through the UDP relay ("udp via socks: ..."). On
+ * success prints "ok warp=<v> gateway=<v> colo=<v>\n" to out.
+ */
+int ws_app_healthcheck(const ws_config_t *cfg, const ws_stop_t *stop, FILE *out, char *err, size_t err_cap);
+
+/*
+ * `status`: prints the registration ("registration: none" or source,
+ * device, account type, license, organization, tunnel addresses and the
+ * two timestamps in RFC 3339), the tunnel (endpoint, handshake age,
+ * rx/tx) and the egress address per family from a trace of 1.1.1.1 and
+ * 2606:4700:4700::1111 ("unavailable (<reason>)" when it fails).
+ */
+int ws_app_status(const ws_config_t *cfg, const ws_stop_t *stop, FILE *out, char *err, size_t err_cap);
+
+/* `register`: ws_id_manager_ensure, then "device <id> (<source>, <account type>)\n". */
+int ws_app_register(const ws_config_t *cfg, const ws_stop_t *stop, FILE *out, char *err, size_t err_cap);
+
+/*
+ * `license <key>`: fails with "no registration yet; start the service
+ * first" when there is no identity; otherwise binds the key and prints
+ * "license bound: account type <type>\n" and
+ * "set WARP_LICENSE to the same key so it is kept after re-registration\n".
+ */
+int ws_app_set_license(const ws_config_t *cfg, const ws_stop_t *stop, const char *key, FILE *out, char *err,
+                       size_t err_cap);
+
+/*
+ * `unregister`: prints "no registration\n" when there is no identity;
+ * otherwise deletes it and prints
+ * "device <id> deleted; restart the container to register a new one\n".
+ */
+int ws_app_unregister(const ws_config_t *cfg, const ws_stop_t *stop, FILE *out, char *err, size_t err_cap);
+
+/*
+ * `diag`: dumps the namespace state for troubleshooting (there is no shell
+ * in the image): ws_net_diag_dump(), then
+ *
+ *   == nftables (inet warpsocks)
+ *   chain <name>: <n> rules              (or "error: <reason>")
+ *   == wireguard
+ *   endpoint=<ep> handshake=<RFC 3339> rx=<bytes> tx=<bytes>   (or "error: ...")
+ *   == /etc/resolv.conf
+ *   <file content>
+ *   == /run/warpsocks/hev.yml
+ *   <file content through ws_mask_passwords>                   (or "error: ...")
+ *
+ * Always returns WS_OK.
+ */
+int ws_app_diag(FILE *out, char *err, size_t err_cap);
+
+/*
+ * Appends conf[0..len) to *out with the value of every "password:" line
+ * hidden: a line whose text before "password:" is only white space becomes
+ * "<indent>password: '***'\n". Other lines, and the number of lines, are
+ * unchanged.
+ */
+int ws_mask_passwords(const char *conf, size_t len, ws_buf_t *out);
+
+/*
+ * The short form of a probe error for `status`: "timeout" for
+ * WS_ERR_TIMEOUT, otherwise err cut to 120 bytes plus "...".
+ */
+void ws_short_err(int rc, const char *err, char *out, size_t out_cap);
+
+#endif /* WS_APP_H */
