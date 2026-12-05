@@ -523,8 +523,8 @@ typedef struct child_plan {
  * Only async-signal-safe calls. The result of write is tested only because
  * glibc marks it warn_unused_result, which a (void) cast does not silence. */
 _Noreturn static void child_fail(int fd, int saved) {
-    if (write(fd, &saved, sizeof saved) < 0) {
-        /* the parent then reports the exit status instead */
+    if (write(fd, &saved, sizeof saved) != (ssize_t)sizeof saved) {
+        _exit(127);
     }
     _exit(127);
 }

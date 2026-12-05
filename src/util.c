@@ -1029,7 +1029,8 @@ int ws_ip_format(const ws_ip_t *ip, char *buf, size_t cap) {
             groups[i] = ((unsigned)ip->addr.v6[2 * i] << 8) | ip->addr.v6[2 * i + 1];
         }
         /* Longest run of zero groups, at least two long, first one wins. */
-        for (i = 0; i < 8; i++) {
+        i = 0;
+        while (i < 8) {
             int j = i;
 
             while (j < 8 && groups[j] == 0) {
@@ -1039,16 +1040,15 @@ int ws_ip_format(const ws_ip_t *ip, char *buf, size_t cap) {
                 best_start = i;
                 best_len = j - i;
             }
-            if (j > i) {
-                i = j - 1;
-            }
+            i = j > i ? j : i + 1;
         }
-        for (i = 0; i < 8; i++) {
+        i = 0;
+        while (i < 8) {
             char grp[8];
 
             if (i == best_start) {
                 put_str(tmp, sizeof tmp, &pos, "::");
-                i += best_len - 1;
+                i += best_len;
                 continue;
             }
             if (i > 0 && i != best_start + best_len) {
@@ -1056,6 +1056,7 @@ int ws_ip_format(const ws_ip_t *ip, char *buf, size_t cap) {
             }
             (void)snprintf(grp, sizeof grp, "%x", groups[i] & 0xffffu);
             put_str(tmp, sizeof tmp, &pos, grp);
+            i++;
         }
     }
     return ws_str_copy(buf, cap, tmp);

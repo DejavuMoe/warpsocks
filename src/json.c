@@ -987,8 +987,12 @@ static int write_double(ws_buf_t *out, double d) {
         if (n < 0 || (size_t)n >= sizeof tmp) {
             return -1;
         }
-        if (strtod(tmp, NULL) == d) {
-            break;
+        {
+            double parsed = strtod(tmp, NULL);
+
+            if (memcmp(&parsed, &d, sizeof d) == 0) {
+                break;
+            }
         }
     }
     return ws_buf_append_str(out, tmp);

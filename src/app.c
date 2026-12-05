@@ -315,20 +315,26 @@ static int app_reapply(app_t *a, char *err, size_t err_cap) {
  * deleted) and rebuilds the tunnel when the config changed or rebuild is set.
  */
 static int app_refresh(app_t *a, bool rebuild, char *err, size_t err_cap) {
-    timeout_ctx_t t;
+    timeout_ctx_t *t;
     ws_cf_api_err_t api_err;
     const ws_stop_t *saved = a->mgr.api.stop;
     bool changed = false, timed_out;
     int rc;
 
-    if (timeout_start(&t, a->stop, (int64_t)WS_REFRESH_TIMEOUT_SEC * 1000, err, err_cap) != 0) {
+    t = calloc(1, sizeof *t);
+    if (t == NULL) {
+        return ws_err_set(err, err_cap, "out of memory");
+    }
+    if (timeout_start(t, a->stop, (int64_t)WS_REFRESH_TIMEOUT_SEC * 1000, err, err_cap) != 0) {
+        free(t);
         return WS_ERR;
     }
     memset(&api_err, 0, sizeof api_err);
-    a->mgr.api.stop = &t.stop;
+    a->mgr.api.stop = &t->stop;
     rc = ws_id_manager_refresh(&a->mgr, &a->id, &changed, &api_err, err, err_cap);
     a->mgr.api.stop = saved;
-    timed_out = timeout_end(&t);
+    timed_out = timeout_end(t);
+    free(t);
     rc = timeout_result(rc, timed_out, err, err_cap);
     if (rc != WS_OK) {
         if (rebuild) {
@@ -656,23 +662,31 @@ static bool wait_stop_or_done(const ws_stop_t *stop, const ws_stop_t *done) {
 
 /* Runs the hev supervisor and the watchdog until one ends or stop fires. */
 static int run_workers(app_t *a, const ws_stop_t *stop, char *err, size_t err_cap) {
-    ws_stop_t inner = WS_STOP_UNSET;
-    run_shared_t sh;
+    ws_stop_t *inner = NULL;
+    run_shared_t *sh = NULL;
     ws_hev_supervisor_t *sup = NULL;
     worker_t *w = NULL;
     pthread_t threads[2];
-    bool started[2] = {false, false}, stopped = false;
+    bool started[2] = {false, false}, stopped = false, mu_init = false;
     char ebuf[128];
     int rc = WS_OK, trc, i;
 
     memset(threads, 0, sizeof threads);
-    memset(&sh, 0, sizeof sh);
-    sh.first = -1;
-    sh.done.rfd = sh.done.wfd = -1;
-    if (pthread_mutex_init(&sh.mu, NULL) != 0) {
-        return ws_err_set(err, err_cap, "init mutex");
+    inner = calloc(1, sizeof *inner);
+    sh = calloc(1, sizeof *sh);
+    if (inner == NULL || sh == NULL) {
+        rc = ws_err_set(err, err_cap, "out of memory");
+        goto out;
     }
-    if (ws_stop_init(&inner) != 0 || ws_stop_init(&sh.done) != 0) {
+    *inner = (ws_stop_t)WS_STOP_UNSET;
+    sh->first = -1;
+    sh->done.rfd = sh->done.wfd = -1;
+    if (pthread_mutex_init(&sh->mu, NULL) != 0) {
+        rc = ws_err_set(err, err_cap, "init mutex");
+        goto out;
+    }
+    mu_init = true;
+    if (ws_stop_init(inner) != 0 || ws_stop_init(&sh->done) != 0) {
         trc = errno;
         rc = ws_err_set(err, err_cap, "create stop token: %s", ws_strerror(trc, ebuf, sizeof ebuf));
         goto out;
@@ -683,14 +697,14 @@ static int run_workers(app_t *a, const ws_stop_t *stop, char *err, size_t err_ca
         rc = ws_err_set(err, err_cap, "out of memory");
         goto out;
     }
-    if (ws_hev_supervisor_init(sup, a->cfg->hev_bin, WS_HEV_CONFIG_PATH, WS_HEV_UID, WS_HEV_UID, &inner) != 0) {
+    if (ws_hev_supervisor_init(sup, a->cfg->hev_bin, WS_HEV_CONFIG_PATH, WS_HEV_UID, WS_HEV_UID, inner) != 0) {
         rc = ws_err_set(err, err_cap, "hev supervisor: invalid binary or config path");
         goto out;
     }
-    a->stop = &inner;
-    a->mgr.api.stop = &inner;
+    a->stop = inner;
+    a->mgr.api.stop = inner;
     for (i = 0; i < 2; i++) {
-        w[i].shared = &sh;
+        w[i].shared = sh;
         w[i].index = i;
         w[i].app = a;
         w[i].sup = sup;
@@ -703,16 +717,16 @@ static int run_workers(app_t *a, const ws_stop_t *stop, char *err, size_t err_ca
         started[1] = trc == 0;
     }
     if (trc != 0) {
-        ws_stop_trigger(&inner);
+        ws_stop_trigger(inner);
         rc = ws_err_set(err, err_cap, "start thread: %s", ws_strerror(trc, ebuf, sizeof ebuf));
         goto join;
     }
 
-    stopped = wait_stop_or_done(stop, &sh.done);
+    stopped = wait_stop_or_done(stop, &sh->done);
     if (stopped) {
         ws_info("shutting down", NULL);
     }
-    ws_stop_trigger(&inner);
+    ws_stop_trigger(inner);
 
 join:
     for (i = 0; i < 2; i++) {
@@ -722,7 +736,7 @@ join:
     }
     if (started[0] && started[1] && !stopped) {
         /* Go: the first error from errc. */
-        int first = sh.first < 0 ? 0 : sh.first;
+        int first = sh->first < 0 ? 0 : sh->first;
 
         rc = w[first].rc;
         if (rc != WS_OK) {
@@ -736,9 +750,17 @@ out:
     a->mgr.api.stop = stop;
     free(w);
     free(sup);
-    ws_stop_close(&sh.done);
-    ws_stop_close(&inner);
-    (void)pthread_mutex_destroy(&sh.mu);
+    if (sh != NULL) {
+        ws_stop_close(&sh->done);
+        if (mu_init) {
+            (void)pthread_mutex_destroy(&sh->mu);
+        }
+        free(sh);
+    }
+    if (inner != NULL) {
+        ws_stop_close(inner);
+        free(inner);
+    }
     return rc;
 }
 

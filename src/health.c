@@ -583,9 +583,7 @@ int ws_prober_udp_dns(const ws_prober_t *p, const ws_endpoint_t *dns, int64_t de
     rc = ws_err_set(err, err_cap, "no DNS answer through the UDP relay");
 
 out:
-    if (udpfd >= 0) {
-        (void)close(udpfd);
-    }
+    (void)close(udpfd);
     (void)close(tcpfd);
     return rc;
 }

@@ -215,11 +215,10 @@ static void handle_udp_associate(fake_socks_t *s, int fd) {
             out[16] = 0;
             out[17] = 1;
             memset(out + 18, 0, 4);
-            if (sendto(ufd, out, 22, MSG_NOSIGNAL, (struct sockaddr *)&from, from_len) >= 0) {
-                (void)pthread_mutex_lock(&s->mu);
-                s->udp_requests++;
-                (void)pthread_mutex_unlock(&s->mu);
-            }
+            (void)pthread_mutex_lock(&s->mu);
+            s->udp_requests++;
+            (void)pthread_mutex_unlock(&s->mu);
+            (void)sendto(ufd, out, 22, MSG_NOSIGNAL, (struct sockaddr *)&from, from_len);
         }
     }
     (void)close(ufd);
@@ -715,11 +714,9 @@ TEST(udp_dns_through_fake_relay) {
     REQUIRE(ws_ip_parse("1.1.1.1", &dns.ip) == 0);
     dns.port = 53;
     CHECK_INT(ws_prober_udp_dns(&p, &dns, 0, NULL, err, sizeof err), WS_OK);
-    (void)pthread_mutex_lock(&s.mu);
-    requests = s.udp_requests;
-    (void)pthread_mutex_unlock(&s.mu);
-    CHECK_INT(requests, 1);
     fake_stop(&s);
+    requests = s.udp_requests;
+    CHECK_INT(requests, 1);
     ws_prober_free(&p);
 }
 
