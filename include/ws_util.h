@@ -453,6 +453,9 @@ WS_WARN_UNUSED int ws_random_bytes(uint8_t *buf, size_t len);
  * (use ws_buf_init_secret for secrets). A file longer than max_bytes is an
  * error (errno EFBIG) and leaves *out as it was. On failure errno keeps the
  * cause - ENOENT for a missing file - and err reads "open <path>: <reason>".
+ * Only regular files are read: the file is opened with O_NONBLOCK and
+ * O_NOCTTY (a FIFO cannot block the open) and checked with fstat() on the
+ * opened descriptor; anything else fails with EISDIR or EINVAL.
  */
 int ws_read_file(const char *path, size_t max_bytes, ws_buf_t *out, char *err, size_t err_cap);
 

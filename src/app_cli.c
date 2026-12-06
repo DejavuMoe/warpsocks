@@ -4,13 +4,11 @@
  * functions of cmd/warpsocks/main.go).
  */
 #include "ws_app.h"
+#include "ws_app_util.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
-#include <poll.h>
-#include <pthread.h>
-#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,95 +23,8 @@
 #include "ws_watchdog.h"
 
 #define NS_PER_SEC INT64_C(1000000000)
-#define TIMER_THREAD_STACK ((size_t)256 << 10)
 #define RESOLV_CONF_MAX ((size_t)1 << 20)
 #define HEV_CONF_MAX ((size_t)1 << 20)
-
-/* ------------------------------------------------------------ timeout token */
-
-/* A stop token that fires when the parent fires or after a timeout (Go: context.WithTimeout). */
-typedef struct timeout_ctx {
-    ws_stop_t stop;
-    ws_stop_t done;
-    const ws_stop_t *parent;
-    int64_t deadline_ns;
-    atomic_int timed_out;
-    pthread_t thread;
-    bool started;
-} timeout_ctx_t;
-
-static void *timeout_main(void *arg) {
-    timeout_ctx_t *t = arg;
-    int rc = ws_io_wait(t->done.rfd, POLLIN, t->deadline_ns, t->parent);
-
-    if (rc == WS_ERR_TIMEOUT) {
-        atomic_store(&t->timed_out, 1);
-        ws_stop_trigger(&t->stop);
-    } else if (rc != WS_OK || ws_stop_is_set(t->parent)) {
-        ws_stop_trigger(&t->stop);
-    }
-    return NULL;
-}
-
-static int timeout_start(timeout_ctx_t *t, const ws_stop_t *parent, int64_t timeout_ms, char *err, size_t err_cap) {
-    pthread_attr_t attr;
-    char ebuf[128];
-    int rc;
-
-    memset(t, 0, sizeof *t);
-    t->stop.rfd = t->stop.wfd = t->done.rfd = t->done.wfd = -1;
-    t->parent = parent;
-    t->deadline_ns = ws_deadline_after_ms(timeout_ms);
-    if (ws_stop_init(&t->stop) != 0 || ws_stop_init(&t->done) != 0) {
-        rc = errno;
-        ws_stop_close(&t->stop);
-        ws_stop_close(&t->done);
-        return ws_err_set(err, err_cap, "create stop token: %s", ws_strerror(rc, ebuf, sizeof ebuf));
-    }
-    rc = pthread_attr_init(&attr);
-    if (rc == 0) {
-        (void)pthread_attr_setstacksize(&attr, TIMER_THREAD_STACK);
-        rc = pthread_create(&t->thread, &attr, timeout_main, t);
-        (void)pthread_attr_destroy(&attr);
-    }
-    if (rc != 0) {
-        ws_stop_close(&t->stop);
-        ws_stop_close(&t->done);
-        return ws_err_set(err, err_cap, "start timer thread: %s", ws_strerror(rc, ebuf, sizeof ebuf));
-    }
-    t->started = true;
-    return WS_OK;
-}
-
-static bool timeout_end(timeout_ctx_t *t) {
-    bool timed_out;
-
-    if (!t->started) {
-        return false;
-    }
-    ws_stop_trigger(&t->done);
-    (void)pthread_join(t->thread, NULL);
-    timed_out = atomic_load(&t->timed_out) != 0;
-    ws_stop_close(&t->stop);
-    ws_stop_close(&t->done);
-    t->started = false;
-    return timed_out;
-}
-
-static int timeout_result(int rc, bool timed_out, char *err, size_t err_cap) {
-    if (rc == WS_OK || !timed_out) {
-        return rc;
-    }
-    if (err != NULL && err_cap > 0 && err[0] != '\0') {
-        char old[WS_ERR_MAX];
-
-        (void)ws_str_copy(old, sizeof old, err);
-        (void)ws_err_set(err, err_cap, "%s: context deadline exceeded", old);
-    } else {
-        (void)ws_err_set(err, err_cap, "context deadline exceeded");
-    }
-    return WS_ERR_TIMEOUT;
-}
 
 /* ----------------------------------------------------------------- helpers */
 
@@ -376,7 +287,7 @@ int ws_app_status(const ws_config_t *cfg, const ws_stop_t *stop, FILE *out, char
 typedef struct cli_mgr {
     ws_id_manager_t mgr;
     ws_identity_t id;
-    timeout_ctx_t timer;
+    ws_timeout_t timer;
 } cli_mgr_t;
 
 /* NewManager under a timeout derived from stop. */
@@ -388,12 +299,12 @@ static cli_mgr_t *cli_mgr_open(const ws_config_t *cfg, const ws_stop_t *stop, in
         (void)ws_err_set(err, err_cap, "out of memory");
         return NULL;
     }
-    if (timeout_start(&c->timer, stop, (int64_t)timeout_sec * 1000, err, err_cap) != 0) {
+    if (ws_timeout_start(&c->timer, stop, (int64_t)timeout_sec * 1000, err, err_cap) != 0) {
         free(c);
         return NULL;
     }
     if (ws_id_manager_init(&c->mgr, cfg, &c->timer.stop) != 0) {
-        (void)timeout_end(&c->timer);
+        (void)ws_timeout_end(&c->timer);
         free(c);
         (void)ws_err_set(err, err_cap, "identity store: data directory path too long");
         return NULL;
@@ -403,9 +314,9 @@ static cli_mgr_t *cli_mgr_open(const ws_config_t *cfg, const ws_stop_t *stop, in
 
 /* Ends the timer, maps a timeout and wipes everything. */
 static int cli_mgr_close(cli_mgr_t *c, int rc, char *err, size_t err_cap) {
-    bool timed_out = timeout_end(&c->timer);
+    ws_timeout_outcome_t outcome = ws_timeout_end(&c->timer);
 
-    rc = timeout_result(rc, timed_out, err, err_cap);
+    rc = ws_timeout_result(rc, outcome, err, err_cap);
     ws_identity_free(&c->id);
     ws_zeroize(c, sizeof *c);
     free(c);

@@ -144,8 +144,9 @@ int ws_id_store_init(ws_id_store_t *s, const char *dir)
  * Reads the identity file into *out (a secret buffer). The file is opened
  * without following a final symlink and without blocking on a FIFO, and
  * must be a regular file: a planted symlink, FIFO or device is refused
- * instead of being followed or hanging startup. On failure errno keeps the
- * cause (ENOENT for a missing file).
+ * instead of being followed or hanging startup. It must not be accessible
+ * to group or others (mode 0600 or tighter, like ws_id_store_save writes
+ * it). On failure errno keeps the cause (ENOENT for a missing file).
  */
 static int read_identity_file(const char *path, ws_buf_t *out, char *err, size_t cap)
 {
@@ -165,6 +166,11 @@ static int read_identity_file(const char *path, ws_buf_t *out, char *err, size_t
     } else if (!S_ISREG(st.st_mode)) {
         saved = EINVAL;
         (void)ws_err_set(err, cap, "open %s: not a regular file", path);
+    } else if ((st.st_mode & 0077) != 0) {
+        /* It holds the private key and the API token: refuse it instead of using a readable copy. */
+        saved = EPERM;
+        (void)ws_err_set(err, cap, "open %s: mode %04o gives access to group or others; run chmod 600 %s", path,
+                         (unsigned)(st.st_mode & 07777), path);
     }
     while (!saved) {
         ssize_t n = read(fd, chunk, sizeof(chunk));
@@ -278,6 +284,21 @@ int ws_id_manager_init(ws_id_manager_t *m, const ws_config_t *cfg, const ws_stop
     return ws_id_store_init(&m->store, cfg->data_dir);
 }
 
+/*
+ * Whether a stored identity can actually run a tunnel: the registration
+ * fields are present and the private key decodes to a 32-byte WireGuard
+ * key. The decoded key is scratch and is wiped on every path.
+ */
+static int identity_usable(const ws_identity_t *id, char *err, size_t cap)
+{
+    uint8_t key[WS_WG_KEY_LEN];
+    int rc = ws_identity_parse_key(id, key);
+    ws_zeroize(key, sizeof(key));
+    if (rc < 0) return ws_err_set(err, cap, "private key: invalid WireGuard key");
+    if (!id->device_id[0] || !id->token[0]) return ws_err_set(err, cap, "device id or token missing");
+    return 0;
+}
+
 static bool service_token(const ws_config_t *cfg)
 {
     return cfg->zt_client_id[0] && cfg->zt_client_secret[0];
@@ -372,7 +393,7 @@ static void apply_license(ws_id_manager_t *m, ws_identity_t *id, const char *fai
 
 int ws_id_manager_ensure(ws_id_manager_t *m, ws_identity_t *out, ws_cf_api_err_t *ae, char *err, size_t cap)
 {
-    if (ae) *ae = (ws_cf_api_err_t){0};
+    ws_cf_api_err_clear(ae);
     int rc = ws_id_store_load(&m->store, out, err, cap);
     if (rc < 0) return rc;
     if (rc == 1) {
@@ -400,7 +421,7 @@ int ws_id_manager_ensure(ws_id_manager_t *m, ws_identity_t *out, ws_cf_api_err_t
         if (rc < 0) return rc;
     }
     apply_license(m, out, "binding WARP+ license failed, continuing with current account");
-    if (ws_cf_config_validate(&out->config, err, cap) < 0) {
+    if (identity_usable(out, err, cap) < 0 || ws_cf_config_validate(&out->config, err, cap) < 0) {
         ws_identity_free(out);
         return ws_err_prefix(err, cap, "stored registration unusable");
     }
@@ -435,7 +456,7 @@ int ws_id_manager_refresh(ws_id_manager_t *m, ws_identity_t *id, bool *changed, 
             rc = ws_err_prefix(err, cap, "registration was revoked and cannot be renewed without a service token");
         } else {
             ws_log(WS_LOG_WARN, "registration revoked or deleted, registering again", NULL);
-            if (ae) *ae = (ws_cf_api_err_t){0};
+            ws_cf_api_err_clear(ae);
             ws_identity_t next;
             rc = register_device(m, &next, ae, err, cap);
             if (!rc) {
@@ -481,12 +502,14 @@ int ws_id_manager_refresh(ws_id_manager_t *m, ws_identity_t *id, bool *changed, 
 int ws_id_manager_set_license(ws_id_manager_t *m, ws_identity_t *id, const char *license, ws_cf_api_err_t *ae,
                               char *err, size_t cap)
 {
-    if (ae) *ae = (ws_cf_api_err_t){0};
+    ws_cf_api_err_clear(ae);
     if (m->cfg->mode != WS_MODE_CONSUMER)
         return ws_err_set(err, cap, "licenses only apply to consumer WARP");
     char value[WS_CF_LICENSE_MAX];
-    if (ws_str_copy(value, sizeof(value), license) < 0)
+    /* Measure before copying: a truncated copy of an overlong license would linger on the stack. */
+    if (!license || strnlen(license, sizeof(value)) >= sizeof(value))
         return ws_err_set(err, cap, "license is too long");
+    (void)ws_str_copy(value, sizeof(value), license);
     int rc = ws_cfapi_set_license(&m->api, id->device_id, id->token, value, &id->account, ae, err, cap);
     if (!rc) {
         (void)ws_str_copy(id->license, sizeof(id->license), value);
@@ -510,7 +533,7 @@ int ws_id_manager_delete_reg(ws_id_manager_t *m, const ws_identity_t *id, ws_cf_
         ws_cfapi_delete_consumer(&m->api, id->device_id, id->token, &local, err, cap);
     if (rc < 0 && ws_cf_is_unauthorized(&local)) {
         rc = 0;
-        local = (ws_cf_api_err_t){0};
+        ws_cf_api_err_clear(&local);
         if (err && cap) err[0] = '\0';
     }
     if (ae) *ae = local;

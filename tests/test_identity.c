@@ -1,6 +1,7 @@
 #include "ws_identity.h"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -51,12 +52,16 @@ typedef struct test_cf_server test_cf_server_t;
 test_cf_server_t *ws_test_cf_server_start(ws_cfapi_client_t *client);
 unsigned ws_test_cf_server_stop(test_cf_server_t *server);
 
+/*
+ * Identity fixtures are private like the files the store writes (0600):
+ * ws_id_store_load refuses an identity that group or others can access.
+ */
 static int write_text(const char *path, const char *text)
 {
-    FILE *file = fopen(path, "w");
-    if (!file) return -1;
-    int rc = fputs(text, file) < 0 ? -1 : 0;
-    if (fclose(file) < 0) rc = -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    int rc = fchmod(fd, 0600) < 0 || ws_write_all(fd, text, strlen(text)) < 0 ? -1 : 0;
+    if (close(fd) < 0) rc = -1;
     return rc;
 }
 
@@ -498,5 +503,80 @@ TEST(refresh_keeps_identity_when_save_fails)
     }
     CHECK_INT(ws_test_cf_server_stop(server), 1);
     ws_identity_free(&id);
+    ws_config_free(&cfg);
+}
+
+/* Audit #5: an identity that group or others can access is refused, with the fix in the message. */
+TEST(store_load_rejects_group_or_other_access)
+{
+    ws_id_store_t s;
+    REQUIRE(ws_id_store_init(&s, ws_test_tmpdir()) == 0);
+    ws_identity_t want = {.version = 1, .source = "consumer", .device_id = "d"}, id;
+    char err[WS_ERR_MAX];
+    REQUIRE(ws_id_store_save(&s, &want, NULL, 0) == 0);
+    REQUIRE(ws_id_store_load(&s, &id, NULL, 0) == 1);
+    static const mode_t loose[] = {0644, 0640, 0604, 0660, 0606};
+    for (size_t i = 0; i < sizeof(loose) / sizeof(loose[0]); ++i) {
+        REQUIRE(chmod(s.path, loose[i]) == 0);
+        err[0] = '\0';
+        CHECK_INT(ws_id_store_load(&s, &id, err, sizeof(err)), -1);
+        CHECK(strstr(err, "chmod 600") != NULL);
+        CHECK(!id.device_id[0]);
+    }
+    REQUIRE(chmod(s.path, 0400) == 0); /* tighter than 0600 is fine */
+    CHECK_INT(ws_id_store_load(&s, &id, NULL, 0), 1);
+    REQUIRE(chmod(s.path, 0600) == 0);
+    CHECK_INT(ws_id_store_load(&s, &id, NULL, 0), 1);
+    CHECK_STR(id.device_id, "d");
+    ws_identity_free(&id);
+    ws_identity_free(&want);
+}
+
+/* Audit #7: a matching identity whose private key does not decode to 32 bytes is not usable. */
+TEST(ensure_rejects_unusable_private_key)
+{
+    ws_id_manager_t m;
+    ws_config_t cfg;
+    test_cf_server_t *server = zt_manager(&m, &cfg, true);
+    REQUIRE(server);
+    ws_identity_t id, again;
+    memset(&again, 0, sizeof(again));
+    if (ensure_id(&m, &id)) {
+        static const char *const bad[] = {"AAAA", "not base64!", ""};
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+            char err[WS_ERR_MAX] = {0};
+            REQUIRE(ws_str_copy(id.private_key, sizeof(id.private_key), bad[i]) == 0);
+            REQUIRE(ws_id_store_save(&m.store, &id, NULL, 0) == 0);
+            CHECK(ws_id_manager_ensure(&m, &again, NULL, err, sizeof(err)) < 0);
+            CHECK(strstr(err, "stored registration unusable") != NULL);
+            CHECK(strstr(err, "private key") != NULL);
+            CHECK(!again.device_id[0]);
+        }
+    }
+    CHECK_INT(ws_test_cf_server_stop(server), 1); /* refused, not silently re-registered */
+    ws_identity_free(&id);
+    ws_identity_free(&again);
+    ws_config_free(&cfg);
+}
+
+/* Audit #15: an overlong license is refused before any copy is made. */
+TEST(set_license_rejects_overlong_license)
+{
+    ws_config_t cfg;
+    ws_id_manager_t m;
+    ws_identity_t id = {0};
+    char lic[WS_CF_LICENSE_MAX + 8], err[WS_ERR_MAX] = {0};
+    ws_config_init(&cfg);
+    cfg.mode = WS_MODE_CONSUMER;
+    REQUIRE(ws_str_copy(cfg.data_dir, sizeof(cfg.data_dir), ws_test_tmpdir()) == 0);
+    REQUIRE(ws_id_manager_init(&m, &cfg, NULL) == 0);
+    memset(lic, 'k', sizeof(lic) - 1);
+    lic[sizeof(lic) - 1] = '\0';
+    CHECK(ws_id_manager_set_license(&m, &id, lic, NULL, err, sizeof(err)) < 0);
+    CHECK_STR(err, "license is too long");
+    CHECK(!id.license[0]);
+    lic[WS_CF_LICENSE_MAX] = '\0'; /* exactly one byte too long */
+    CHECK(ws_id_manager_set_license(&m, &id, lic, NULL, err, sizeof(err)) < 0);
+    CHECK_STR(err, "license is too long");
     ws_config_free(&cfg);
 }

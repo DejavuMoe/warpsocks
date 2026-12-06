@@ -92,15 +92,30 @@ typedef struct ws_hev_supervisor {
     int backoff_min_ms; /* 1000, doubled after every restart */
     int backoff_max_ms; /* 30000 */
     int term_grace_ms;  /* 5000 between SIGTERM and SIGKILL */
+    /*
+     * Output of ws_hev_supervisor_run(): true when a hev child could not be
+     * confirmed terminated (waitpid neither reaped it nor reported ECHILD
+     * after SIGKILL). The run then fails even though the stop token is
+     * set, and the caller must not remove the fail-closed routing guard:
+     * hev may still be running. Read it only after the run returned.
+     */
+    bool child_unreaped;
 } ws_hev_supervisor_t;
 
 int ws_hev_supervisor_init(ws_hev_supervisor_t *s, const char *bin, const char *config_path, uid_t uid, gid_t gid,
                            const ws_stop_t *stop);
 
 /*
- * Blocks until the stop token is triggered (returns WS_OK) or hev
- * crash-loops (returns WS_ERR with "hev-socks5-server keeps crashing: last
- * error: ...").
+ * Blocks until the stop token is triggered (returns WS_OK and leaves err
+ * empty, even when hev had crashed before) or hev crash-loops (returns
+ * WS_ERR with "hev-socks5-server keeps crashing: last error: ..."). The
+ * loop is an explicit phase machine (STARTING, RUNNING, BACKOFF, then
+ * CRASH_LOOP, UNREAPED or STOPPED). A run enters CHILD_REAPED only once the
+ * child's termination is confirmed by waitpid (or ECHILD); when a wait or
+ * poll fails the child is SIGKILLed and reaped with a blocking waitpid. If
+ * even that cannot be confirmed, s->child_unreaped is set and the call
+ * returns WS_ERR ("cannot confirm hev-socks5-server terminated: ...") -
+ * also when the stop token is set - and hev is never restarted.
  *
  * One run: fork; the child calls setgroups(0, NULL), setgid(gid),
  * setuid(uid) and execve(bin, {bin, config_path}, child env) with stdin

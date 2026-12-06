@@ -208,8 +208,18 @@ void ws_net_close(ws_net_t *n);
  * /proc/sys/net/ipv6/conf/wg0/disable_ipv6 and add the address as /128 -
  * if that fails, warn and continue with IPv6 egress off; link up; routes
  * (ws_net_route_plan); rules (ws_net_rule_plan; a failing IPv6 rule is
- * ignored when IPv6 is disabled); nftables; resolv.conf (a failure there
- * is only a warning).
+ * ignored only when the kernel error proves it cannot route IPv6 at all -
+ * EAFNOSUPPORT, EOPNOTSUPP, ENOPROTOOPT or EPROTONOSUPPORT; the
+ * disable_ipv6 sysctl alone is no proof, and a failed IPv6 guard otherwise
+ * fails the apply); nftables; resolv.conf (a failure there fails the
+ * apply: DNS must not bypass the tunnel).
+ *
+ * The parameters and the rule plan are validated before the manager is
+ * touched: such a failure keeps the previous phase (a READY tunnel stays
+ * READY, with its parameters current). A failure after the old tunnel was
+ * touched removes what was built of the new one (uid rules, table-51820
+ * routes, wg0, nftables) and ends in WS_NET_FAILED_CLOSED: the guard and
+ * the "from" rules stay, nothing else.
  */
 int ws_net_apply(ws_net_t *n, const ws_net_params_t *p, char *err, size_t err_cap);
 
@@ -234,11 +244,82 @@ int ws_net_stats(ws_net_t *n, ws_wg_peer_stats_t *out, char *err, size_t err_cap
 void ws_net_teardown(ws_net_t *n);
 
 /*
+ * Like ws_net_teardown() but keeps the fail-closed guard (WS_PRIO_GUARD) and
+ * the "from" reply rules: for when the SOCKS server may still be running
+ * (its termination could not be confirmed), so that its uid still cannot
+ * reach the main table. The phase becomes WS_NET_FAILED_CLOSED (WS_NET_EMPTY
+ * when no guard was ever installed).
+ */
+void ws_net_teardown_keep_guard(ws_net_t *n);
+
+/*
  * The parameters in effect after the last successful apply/set_endpoint
  * (egress_v6 may have been turned off by ws_net_apply), or NULL before
- * apply, after a failed apply, or after teardown.
+ * apply, after an apply that failed once it touched the tunnel, or after
+ * teardown. The pointer is borrowed from n and its content is NOT protected
+ * by a lock: it stays valid only until the next ws_net_apply,
+ * ws_net_set_endpoint, ws_net_teardown* or ws_net_close, so the caller must
+ * serialize every use of it (including its reads) with those calls, or take
+ * a copy while they cannot run. Only ws_net_phase() is safe to call
+ * concurrently with them.
  */
 const ws_net_params_t *ws_net_current(const ws_net_t *n);
+
+/*
+ * Lifecycle of a manager. The phase is the single source of truth for
+ * "are parameters in effect" (ws_net_current() is non-NULL exactly in
+ * WS_NET_READY) and for "is the fail-closed guard known to be installed".
+ *
+ *   WS_NET_EMPTY          nothing installed: after ws_net_init(), after
+ *                         ws_net_teardown(), or after an apply from EMPTY
+ *                         that failed before the guard came up
+ *   WS_NET_GUARDED        an apply is running: the prio-110 guard is in
+ *                         place, the tunnel is being (re)built
+ *   WS_NET_READY          the last apply (or set_endpoint) succeeded
+ *   WS_NET_FAILED_CLOSED  an apply failed after it touched the tunnel and
+ *                         the partial tunnel was removed again: only the
+ *                         guard (and the "from" reply rules) remain, so hev
+ *                         traffic is blocked until the next apply or
+ *                         teardown, and no parameters are current. A
+ *                         failure before the tunnel was touched does not
+ *                         end here: the previous phase is kept.
+ *
+ *   EMPTY --apply--> [GUARDED] --ok--> READY --set_endpoint ok--> READY
+ *                        |                  \--apply--> GUARDED ...
+ *                        |                  \--apply refused up front--> READY
+ *                        \--fail--> FAILED_CLOSED --apply--> GUARDED ...
+ *   any --teardown--> EMPTY
+ */
+typedef enum ws_net_phase {
+    WS_NET_EMPTY = 0,
+    WS_NET_GUARDED,
+    WS_NET_READY,
+    WS_NET_FAILED_CLOSED,
+} ws_net_phase_t;
+
+/* What drives a transition (see ws_net_phase_next). */
+typedef enum ws_net_event {
+    WS_NET_EV_APPLY_BEGIN = 0, /* an apply took the lock; the old parameters stop being current */
+    WS_NET_EV_GUARD_UP,        /* the fail-closed guard rules are installed (or still are) */
+    WS_NET_EV_CONFIGURED,      /* apply / set_endpoint finished successfully */
+    WS_NET_EV_FAILED,          /* apply failed */
+    WS_NET_EV_TEARDOWN,        /* everything was removed */
+} ws_net_event_t;
+
+/*
+ * The pure transition table. Combinations that cannot happen in a correct
+ * run (WS_NET_EV_CONFIGURED without the guard, an unknown phase or event)
+ * yield WS_NET_FAILED_CLOSED, never WS_NET_READY.
+ */
+ws_net_phase_t ws_net_phase_next(ws_net_phase_t from, ws_net_event_t ev);
+/*
+ * The current phase; WS_NET_EMPTY for NULL. Thread-safe: an atomic read that
+ * needs no lock, so a status reader never races with a transition (and
+ * never waits for a netlink exchange).
+ */
+ws_net_phase_t ws_net_phase(const ws_net_t *n);
+/* "empty", "guarded", "ready", "failed-closed"; "unknown" otherwise. */
+const char *ws_net_phase_name(ws_net_phase_t phase);
 
 /* --------------------------------------------- stand-alone queries (CLI) */
 
@@ -249,6 +330,7 @@ int ws_net_wg_stats(ws_wg_peer_stats_t *out, char *err, size_t err_cap);
  * The container's own global addresses (eth0 etc.): every address of every
  * link except "lo" and wg0 that is not loopback, link-local or multicast.
  * Stores up to out_cap of them and sets *out_count to the number stored.
+ * A failed link or address dump is an error (never an empty list).
  */
 int ws_net_local_addrs(ws_ip_t *out, size_t out_cap, size_t *out_count, char *err, size_t err_cap);
 
@@ -267,7 +349,10 @@ bool ws_net_ipv6_available(void);
 /*
  * Writes ws_net_render_resolv_conf() to /etc/resolv.conf, truncating in
  * place (the file is a bind mount: write-and-rename would fail). Does
- * nothing when n is 0.
+ * nothing when n is 0. The file must be a regular file; it is checked on
+ * the opened descriptor before anything is truncated. When it is readable,
+ * its previous contents are saved and written back if the truncation or
+ * the write fails, and the error says whether that restore worked.
  */
 int ws_net_write_resolv_conf(const ws_ip_t *dns, size_t n, char *err, size_t err_cap);
 

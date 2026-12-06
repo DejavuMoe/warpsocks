@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -563,4 +564,119 @@ TEST(supervisor_stop_before_start_returns_promptly) {
     CHECK(ws_time_now_ns() - start < (int64_t)2000 * 1000000);
     CHECK_STR(err, "");
     ws_stop_close(&stop);
+}
+
+/* SM-06: a stop that arrives during the restart backoff is a clean end, without the crash's error text. */
+TEST(supervisor_stop_during_backoff_is_clean) {
+    ws_stop_t stop = WS_STOP_UNSET;
+    ws_hev_supervisor_t s;
+    supervisor_thread_t t;
+    pthread_t thread;
+    int64_t start;
+
+    REQUIRE(ws_stop_init(&stop) == WS_OK);
+    REQUIRE(ws_hev_supervisor_init(&s, "/bin/false", "x", geteuid(), getegid(), &stop) == WS_OK);
+    s.max_fails = 5;
+    s.backoff_min_ms = 30000; /* the stop must cut this short */
+    s.backoff_max_ms = 30000;
+    memset(&t, 0, sizeof t);
+    t.s = &s;
+    start = ws_time_now_ns();
+    REQUIRE(pthread_create(&thread, NULL, supervisor_main, &t) == 0);
+    (void)usleep(300000); /* /bin/false has exited by now: the supervisor is in its backoff */
+    ws_stop_trigger(&stop);
+    CHECK_INT(pthread_join(thread, NULL), 0);
+    CHECK_INT(t.rc, WS_OK);
+    CHECK_STR(t.err, "");
+    CHECK(ws_time_now_ns() - start < (int64_t)5000 * 1000000);
+    ws_stop_close(&stop);
+}
+
+/* SM-06: CHILD_STOPPING escalates to SIGKILL when hev ignores SIGTERM, and the child is reaped. */
+TEST(supervisor_kills_child_that_ignores_sigterm) {
+    char script[WS_PATH_MAX];
+    char marker[WS_PATH_MAX];
+    char pidfile[WS_PATH_MAX + 8];
+    char content[2 * WS_PATH_MAX + 128];
+    char got[32];
+    char pidtext[32];
+    ws_stop_t stop = WS_STOP_UNSET;
+    ws_hev_supervisor_t s;
+    supervisor_thread_t t;
+    pthread_t thread;
+    int64_t start;
+    long pid;
+
+    (void)snprintf(script, sizeof script, "%s/hev-stubborn.sh", ws_test_tmpdir());
+    (void)snprintf(marker, sizeof marker, "%s/hev-stubborn", ws_test_tmpdir());
+    (void)snprintf(pidfile, sizeof pidfile, "%s.pid", marker);
+    (void)snprintf(content, sizeof content,
+                   "#!/bin/sh\ntrap '' TERM\nprintf $$ > '%s'\nprintf started > '%s'\nwhile :; do sleep 1; done\n",
+                   pidfile, marker);
+    REQUIRE(write_file_mode(script, content, 0700) == 0);
+    REQUIRE(ws_stop_init(&stop) == WS_OK);
+    REQUIRE(ws_hev_supervisor_init(&s, "/bin/sh", script, geteuid(), getegid(), &stop) == WS_OK);
+    s.term_grace_ms = 100;
+    memset(&t, 0, sizeof t);
+    t.s = &s;
+    REQUIRE(pthread_create(&thread, NULL, supervisor_main, &t) == 0);
+    wait_marker(marker, got, sizeof got);
+    CHECK_STR(got, "started");
+    start = ws_time_now_ns();
+    ws_stop_trigger(&stop);
+    CHECK_INT(pthread_join(thread, NULL), 0);
+    CHECK_INT(t.rc, WS_OK);
+    CHECK_STR(t.err, "");
+    CHECK(ws_time_now_ns() - start < (int64_t)3000 * 1000000); /* grace + SIGKILL, not the 5 s default */
+    /* H1: termination was confirmed - the child is really gone (reaped: not even a zombie) - and says so. */
+    CHECK(!s.child_unreaped);
+    wait_marker(pidfile, pidtext, sizeof pidtext);
+    pid = strtol(pidtext, NULL, 10);
+    REQUIRE(pid > 1);
+    errno = 0;
+    CHECK(kill((pid_t)pid, 0) == -1 && errno == ESRCH);
+    ws_stop_close(&stop);
+}
+
+/*
+ * H1: a failed wait is never taken for an exit. With SIGCHLD ignored the
+ * kernel reaps the child itself, so waitpid() answers ECHILD: the supervisor
+ * must treat that as a failed wait, end the (already gone) child for certain
+ * and confirm it through ECHILD - not mark it unreaped, not hang.
+ */
+TEST(supervisor_confirms_termination_through_echild) {
+    struct sigaction ign, old;
+    ws_hev_supervisor_t s;
+    char err[WS_ERR_MAX] = "";
+    char script[WS_PATH_MAX];
+    int rc;
+
+    (void)snprintf(script, sizeof script, "%s/hev-echild.sh", ws_test_tmpdir());
+    REQUIRE(write_file_mode(script, "#!/bin/sh\nsleep 0.2\nexit 3\n", 0700) == 0);
+    memset(&ign, 0, sizeof ign);
+    ign.sa_handler = SIG_IGN;
+    REQUIRE(sigemptyset(&ign.sa_mask) == 0);
+    REQUIRE(sigaction(SIGCHLD, &ign, &old) == 0);
+    REQUIRE(ws_hev_supervisor_init(&s, "/bin/sh", script, geteuid(), getegid(), NULL) == WS_OK);
+    s.max_fails = 1;
+    s.backoff_min_ms = 1;
+    s.backoff_max_ms = 1;
+    rc = ws_hev_supervisor_run(&s, err, sizeof err);
+    CHECK_INT(sigaction(SIGCHLD, &old, NULL), 0);
+    CHECK_INT(rc, WS_ERR);
+    CHECK(strstr(err, "keeps crashing") != NULL);
+    CHECK(strstr(err, "wait for hev-socks5-server: failed") != NULL);
+    CHECK(!s.child_unreaped); /* ECHILD confirmed that it is gone */
+}
+
+TEST(supervisor_reports_confirmed_children_as_reaped) {
+    ws_hev_supervisor_t s;
+    char err[WS_ERR_MAX] = "";
+
+    REQUIRE(ws_hev_supervisor_init(&s, "/bin/false", "x", geteuid(), getegid(), NULL) == WS_OK);
+    CHECK(!s.child_unreaped);
+    s.child_unreaped = true; /* a stale value from an earlier run must not survive */
+    s.max_fails = 1;
+    CHECK_INT(ws_hev_supervisor_run(&s, err, sizeof err), WS_ERR);
+    CHECK(!s.child_unreaped);
 }

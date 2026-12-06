@@ -153,17 +153,29 @@ typedef struct ws_cf_api_err {
     bool is_api_err;
     int http_status;
     int code;                         /* errors[0].code, 0 if absent */
-    char message[WS_CF_ERR_TEXT_MAX]; /* errors[0].message, cut to 200 bytes + "..." */
-    char body[WS_CF_ERR_TEXT_MAX];    /* response body, cut to 200 bytes + "..." */
+    /*
+     * errors[0].message, cut to 200 bytes + "...", with non-printable bytes
+     * as '?' and token-shaped runs (20+ base64/base64url characters) as
+     * "[redacted]": it is meant for logs and stderr.
+     */
+    char message[WS_CF_ERR_TEXT_MAX];
+    char body[WS_CF_ERR_TEXT_MAX]; /* always "": the raw response body is never kept */
 } ws_cf_api_err_t;
 
 /* ---------------------------------------------------------- pure helpers */
 
+/*
+ * Resets *err to "no API error" (wiping any copied response text). NULL-safe.
+ * Every API entry point calls it first, so a failure that never reached the
+ * server cannot be mistaken for the previous call's answer.
+ */
+void ws_cf_api_err_clear(ws_cf_api_err_t *err);
 /* Go: newAPIError. Builds *out from a status code and response body. */
 void ws_cf_api_err_parse(int http_status, const char *body, size_t body_len, ws_cf_api_err_t *out);
 /*
- * Go: APIError.Error(). "cloudflare api: HTTP 401: code 2016: unauthorized",
- * or "cloudflare api: HTTP 429: <body>" when there is no message.
+ * Go: APIError.Error(). "cloudflare api: HTTP 401: code 2016: unauthorized";
+ * without a message "cloudflare api: HTTP 400: code 1001", or just
+ * "cloudflare api: HTTP 429". The response body is never quoted.
  */
 void ws_cf_api_err_format(const ws_cf_api_err_t *e, char *buf, size_t cap);
 /* The registration is gone: HTTP 401 or code 2016. False for NULL or !is_api_err. */
@@ -275,7 +287,11 @@ typedef struct ws_tls_opts {
      * distroless runtime image).
      */
     const char *ca_file;
-    bool insecure_skip_verify; /* tests against a loopback server only */
+    /*
+     * Tests against a loopback server only: ws_tls_connect_fd refuses it
+     * unless the peer is 127.0.0.0/8, ::1 (also IPv4-mapped) or a Unix socket.
+     */
+    bool insecure_skip_verify;
 } ws_tls_opts_t;
 
 /*
@@ -308,8 +324,12 @@ typedef struct ws_http_req {
     const void *body; /* NULL = no body; otherwise Content-Length is added */
     size_t body_len;
     /*
-     * The response body is read up to this many bytes and the rest is
-     * discarded (Go: io.LimitReader), 0 = WS_CF_MAX_RESPONSE.
+     * The largest response body accepted, 0 = WS_CF_MAX_RESPONSE. A larger
+     * body is an error ("body exceeds N bytes"), never a truncated success:
+     * a Content-Length over the limit is refused before the body is read,
+     * and a chunked or close-delimited body must end within it. The chunk
+     * framing (size lines, extensions, trailers) may add at most the limit
+     * plus 64 KiB on top.
      */
     size_t max_body;
 } ws_http_req_t;

@@ -40,16 +40,22 @@ static int msg_fail(ws_nl_msg_t *m) {
     return WS_ERR;
 }
 
-/* Claims n zeroed bytes at the end, or fails without touching the buffer. */
-static uint8_t *msg_grow(ws_nl_msg_t *m, size_t n) {
+/*
+ * Claims n bytes at the end, or fails without touching the buffer. The
+ * caller writes the first `used` bytes; only the alignment padding after
+ * them (n - used bytes) is zeroed here, so no byte is written twice.
+ */
+static uint8_t *msg_grow(ws_nl_msg_t *m, size_t used, size_t n) {
     uint8_t *p;
 
-    if (m->failed || m->data == NULL || m->len > m->cap || n > m->cap - m->len) {
+    if (m->failed || m->data == NULL || m->len > m->cap || n > m->cap - m->len || used > n) {
         m->failed = true;
         return NULL;
     }
     p = m->data + m->len;
-    memset(p, 0, n);
+    if (n > used) {
+        memset(p + used, 0, n - used);
+    }
     m->len += n;
     return p;
 }
@@ -63,7 +69,7 @@ int ws_nl_msg_begin(ws_nl_msg_t *m, uint16_t type, uint16_t flags, uint32_t seq)
         return msg_fail(m);
     }
     at = m->len;
-    p = msg_grow(m, HDR_LEN);
+    p = msg_grow(m, HDR_LEN, HDR_LEN); /* the whole header is written below */
     if (p == NULL) {
         return WS_ERR;
     }
@@ -85,7 +91,7 @@ int ws_nl_msg_put_raw(ws_nl_msg_t *m, const void *data, size_t len) {
         (len > 0 && data == NULL)) {
         return msg_fail(m);
     }
-    p = msg_grow(m, ws_nl_align(len));
+    p = msg_grow(m, len, ws_nl_align(len));
     if (p == NULL) {
         return WS_ERR;
     }
@@ -125,7 +131,7 @@ int ws_nl_put(ws_nl_msg_t *m, uint16_t type, const void *data, size_t len) {
         return msg_fail(m);
     }
     /* len is at most 65531 here, so neither the alignment nor the sum can wrap. */
-    p = msg_grow(m, ATTR_HDR_LEN + ws_nl_align(len));
+    p = msg_grow(m, ATTR_HDR_LEN + len, ATTR_HDR_LEN + ws_nl_align(len));
     if (p == NULL) {
         return WS_ERR;
     }
@@ -162,16 +168,17 @@ int ws_nl_put_str(ws_nl_msg_t *m, uint16_t type, const char *s) {
 }
 
 int ws_nl_put_strz(ws_nl_msg_t *m, uint16_t type, const char *s) {
-    size_t n;
-
     if (s == NULL) {
         return msg_fail(m);
     }
-    n = strlen(s);
-    if (n >= ATTR_MAX_PAYLOAD) {
+    return ws_nl_put_strz_len(m, type, s, strlen(s));
+}
+
+int ws_nl_put_strz_len(ws_nl_msg_t *m, uint16_t type, const char *s, size_t len) {
+    if (s == NULL || len >= ATTR_MAX_PAYLOAD || s[len] != '\0') {
         return msg_fail(m);
     }
-    return ws_nl_put(m, type, s, n + 1);
+    return ws_nl_put(m, type, s, len + 1);
 }
 
 int ws_nl_nest_begin(ws_nl_msg_t *m, uint16_t type) {
@@ -183,7 +190,7 @@ int ws_nl_nest_begin(ws_nl_msg_t *m, uint16_t type) {
         return msg_fail(m);
     }
     at = m->len;
-    p = msg_grow(m, ATTR_HDR_LEN);
+    p = msg_grow(m, ATTR_HDR_LEN, ATTR_HDR_LEN);
     if (p == NULL) {
         return WS_ERR;
     }
@@ -455,7 +462,8 @@ int ws_nl_txn_feed(ws_nl_txn_t *t, const uint8_t *buf, size_t len) {
              * subsystem, commit error, out of memory) against the batch
              * begin message; the per-message ACKs may then never come.
              */
-            if (v.type == NLMSG_ERROR && (code = txn_error_code(&v)) != 0) {
+            if (v.type == NLMSG_ERROR &&
+                (code = v.payload_len < sizeof(struct nlmsgerr) ? EBADMSG : txn_error_code(&v)) != 0) {
                 txn_record(t, code, &v);
                 t->aborted = true;
                 return WS_OK;
@@ -478,7 +486,8 @@ int ws_nl_txn_feed(ws_nl_txn_t *t, const uint8_t *buf, size_t len) {
             txn_settle(t, idx);
             break;
         case NLMSG_ERROR:
-            code = txn_error_code(&v);
+            /* struct nlmsgerr: the error and the request's header, both required. */
+            code = v.payload_len < sizeof(struct nlmsgerr) ? EBADMSG : txn_error_code(&v);
             if (code != 0) {
                 txn_record(t, code, &v);
             }
@@ -489,8 +498,11 @@ int ws_nl_txn_feed(ws_nl_txn_t *t, const uint8_t *buf, size_t len) {
             if (t->dump && (v.flags & NLM_F_DUMP_INTR) != 0) {
                 t->dump_intr = true;
             }
-            /* The end of a dump carries the dump's return value. */
-            if (v.payload_len >= sizeof(int32_t) && (code = txn_error_code(&v)) != 0) {
+            /*
+             * The end of a dump carries the dump's return value. An empty
+             * payload is accepted (older kernels); a partial one is not.
+             */
+            if (v.payload_len > 0 && (code = txn_error_code(&v)) != 0) {
                 txn_record(t, code, &v);
             }
             txn_settle(t, idx);

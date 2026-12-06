@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "ws_config.h"
@@ -1043,6 +1044,11 @@ TEST(secret_file_errors) {
                  "SOCKS_USER and SOCKS_PASS must be set together");
     CHECK(strstr(g_err, "top") == NULL);
 
+    /* Path traversal in a *_FILE value is rejected before any open. */
+    set("SOCKS_PASS_FILE", "/run/secrets/../../etc/passwd");
+    EXPECT_ERROR("SOCKS_PASS_FILE: path must not contain '..'\n"
+                 "SOCKS_USER and SOCKS_PASS must be set together");
+
     /* Control characters inside a file are rejected like those in the variable. */
     (void)snprintf(path, sizeof path, "%s/multiline", dir);
     REQUIRE(write_file(path, "line1\nline2\n", 12) == 0);
@@ -1065,6 +1071,43 @@ TEST(secret_file_errors) {
     set("SOCKS_PASS_FILE", dir);
     CHECK_INT(load(), -1);
     CHECK(strncmp(g_err, "SOCKS_PASS_FILE: ", 17) == 0);
+
+    /*
+     * Audit #4: a FIFO without a writer must not hang startup in open();
+     * it is opened non-blocking and refused as not a regular file.
+     */
+    (void)snprintf(path, sizeof path, "%s/fifo", dir);
+    REQUIRE(mkfifo(path, 0600) == 0);
+    set("SOCKS_PASS_FILE", path);
+    (void)snprintf(want, sizeof want,
+                   "SOCKS_PASS_FILE: read %s: not a regular file\n"
+                   "SOCKS_USER and SOCKS_PASS must be set together",
+                   path);
+    EXPECT_ERROR(want);
+    REQUIRE(unlink(path) == 0);
+
+    clear_env();
+    free(big);
+}
+
+/* The environment path of a secret needs no file and keeps the value exactly (trimmed). */
+TEST(secret_from_environment_is_trimmed_and_bounded) {
+    char *big = repeat('P', WS_SECRET_FILE_MAX + 1);
+
+    REQUIRE(big != NULL);
+    clear_env();
+    set("SOCKS_USER", "  user\t");
+    set("SOCKS_PASS", "\npass word \r\n");
+    CHECK_INT(load(), 0);
+    CHECK_STR(g_cfg.socks_user, "user");
+    CHECK_STR(g_cfg.socks_pass, "pass word");
+    ws_config_free(&g_cfg);
+
+    /* Over the secret limit: refused without quoting it. */
+    set("SOCKS_PASS", big);
+    CHECK_INT(load(), -1);
+    CHECK(strstr(g_err, "SOCKS_PASS is too long") != NULL);
+    CHECK(strstr(g_err, "PPPP") == NULL);
 
     clear_env();
     free(big);

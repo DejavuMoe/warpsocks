@@ -358,6 +358,40 @@ TEST(buf_max_cap_is_enforced) {
     ws_buf_free(&b);
 }
 
+TEST(buf_sticky_oom_contract) {
+    ws_buf_t b;
+
+    /* Overflow leaves content intact and sets the sticky oom flag. */
+    ws_buf_init(&b, 8);
+    CHECK_INT(ws_buf_append_str(&b, "x"), WS_OK);
+    CHECK_INT(ws_buf_append(&b, "12345678", 8), WS_ERR); /* 9 > max_cap */
+    CHECK(b.oom);
+    CHECK_INT(b.len, 1);
+    CHECK_STR(ws_buf_cstr(&b), "x");
+
+    /* Sticky: even a fitting 1-byte append fails and changes nothing. */
+    CHECK_INT(ws_buf_append_char(&b, 'y'), WS_ERR);
+    CHECK(b.oom);
+    CHECK_INT(b.len, 1);
+    CHECK_STR(ws_buf_cstr(&b), "x");
+
+    /* ws_buf_reset empties the buffer and clears oom (ws_util.h). */
+    ws_buf_reset(&b);
+    CHECK(!b.oom);
+    CHECK_INT(b.len, 0);
+    CHECK_INT(ws_buf_append_char(&b, 'y'), WS_OK);
+    CHECK_STR(ws_buf_cstr(&b), "y");
+    ws_buf_free(&b);
+
+    /* Fresh empty buffer: oversized append leaves no partial bytes. */
+    ws_buf_init(&b, 4);
+    CHECK_INT(ws_buf_append(&b, "12345", 5), WS_ERR);
+    CHECK(b.oom);
+    CHECK_INT(b.len, 0);
+    CHECK_STR(ws_buf_cstr(&b), "");
+    ws_buf_free(&b);
+}
+
 TEST(buf_append_is_all_or_nothing) {
     ws_buf_t b;
 
@@ -3602,4 +3636,71 @@ TEST(json_mutation_fuzz) {
     CHECK_INT(unstable, 0);
     CHECK(accepted > 100);     /* the mutations are not all fatal ... */
     CHECK(accepted < 29000);   /* ... and most of them are detected */
+}
+
+/* The reference for the double writer: the first "%.*g" precision (1..17) that reads back exactly. */
+static void shortest_g_reference(double d, char *out, size_t cap) {
+    int prec;
+
+    for (prec = 1; prec <= 17; prec++) {
+        double back;
+
+        (void)snprintf(out, cap, "%.*g", prec, d);
+        back = strtod(out, NULL);
+        if (memcmp(&back, &d, sizeof d) == 0) {
+            return;
+        }
+    }
+}
+
+/*
+ * The writer finds the shortest precision with one or two formatting
+ * rounds instead of up to 17. Its output must stay byte-for-byte that of
+ * the exhaustive search: normal values of every magnitude, values with
+ * 15/16/17 significant digits, powers of ten (where "%g" switches to an
+ * exponent), subnormals and pseudo-random bit patterns.
+ */
+TEST(json_write_double_matches_exhaustive_search) {
+    static const double fixed[] = {
+        0.0, -0.0, 1.0, -1.0, 0.1, 0.2, 0.3, 1e10, 1e15, 1e16, 1e17, 1e21, 1e22, 1e-5, 1e-4, 123456789012345.0,
+        1234567890123456.0, 12345678901234567.0, 0.1 + 0.2, 1.0 / 3.0, 2.0 / 3.0, 3.141592653589793,
+        2.718281828459045, 1.7976931348623157e308, 2.2250738585072014e-308, 2.2250738585072009e-308,
+        4.9406564584124654e-324, 1e-320, 9007199254740993.0, 5e-324, 123.456, 9.999999999999999e22,
+    };
+    uint64_t x = 0x9e3779b97f4a7c15ULL;
+    size_t i;
+
+    for (i = 0; i < ARRAY_LEN(fixed) + 20000; i++) {
+        double d;
+        char want[64];
+        char *text;
+        ws_json_t *v;
+
+        if (i < ARRAY_LEN(fixed)) {
+            d = fixed[i];
+        } else {
+            uint64_t bits;
+
+            x ^= x << 13; /* xorshift64 */
+            x ^= x >> 7;
+            x ^= x << 17;
+            bits = x;
+            memcpy(&d, &bits, sizeof d);
+            if (!isfinite(d)) {
+                continue;
+            }
+        }
+        shortest_g_reference(d, want, sizeof want);
+        v = ws_json_new_f64(d);
+        REQUIRE(v != NULL);
+        text = to_text(v, false);
+        if (text == NULL || strcmp(text, want) != 0) {
+            ws_test_failf(__FILE__, __LINE__, "double %a: got \"%s\", want \"%s\"", d, text ? text : "(null)", want);
+            free(text);
+            ws_json_free(v);
+            break;
+        }
+        free(text);
+        ws_json_free(v);
+    }
 }

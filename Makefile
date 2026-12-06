@@ -7,9 +7,12 @@
 #   make test-netsetup       netsetup plans            (no OpenSSL)
 #   make test-hev            hev + health              (no OpenSSL)
 #   make test-app            watchdog + app helpers    (no OpenSSL)
+#   make bench               core hot-path micro-benchmarks (tests/bench_core.c), CSV on stdout
 #   make test-cfapi          cfapi + identity          (needs OpenSSL)
 #   make analyze             gcc -fanalyzer over src/*.c
 #   make check-headers       every include/ws_*.h compiles on its own
+#   make check-arch          architecture gates: check-banned check-layering check-policy
+#                            (banned calls, module layering, tools/check_policy.py)
 #   make clean
 #
 # Every target is safe under -j: `make -j"$(nproc)" check-headers analyze`
@@ -37,10 +40,11 @@
 #   netsetup    src/netsetup*.c                               tests/test_netsetup*.c
 #   hev         src/hev*.c src/health*.c - health_trace*.c    tests/test_hev*.c tests/test_health*.c
 #   app         src/cfapi_types.c src/watchdog*.c             tests/test_watchdog*.c tests/test_app*.c
-#               src/app_util*.c
+#               src/app_util*.c src/netsetup*.c
 #   binary      src/*.c (adds health_trace.c, app.c, app_cli.c, main.c)
 #
-# OpenSSL headers are included only by src/cfapi_tls.c and src/identity.c.
+# OpenSSL headers are included only by src/cfapi_tls.c and src/identity.c
+# (enforced by `make check-layering`).
 # tests/test_main.c is the shared harness: it runs every TEST() of the test
 # files linked with it.
 
@@ -100,7 +104,7 @@ FOUNDATION_SRCS := src/util.c src/json.c src/config.c
 CFAPI_SRCS      := $(sort $(wildcard src/cfapi*.c src/identity*.c))
 NETSETUP_SRCS   := $(sort $(wildcard src/netsetup*.c))
 HEV_SRCS        := $(sort $(filter-out src/health_trace%,$(wildcard src/hev*.c src/health*.c)))
-APP_SRCS        := $(sort $(wildcard src/cfapi_types.c src/watchdog*.c src/app_util*.c))
+APP_SRCS        := $(sort $(wildcard src/cfapi_types.c src/watchdog*.c src/app_util*.c) $(NETSETUP_SRCS))
 
 TEST_HARNESS          := tests/test_main.c
 FOUNDATION_TEST_SRCS  := tests/test_util_json.c tests/test_config.c
@@ -203,6 +207,23 @@ $(eval $(call suite,cfapi,$(CFAPI_SRCS),$(CFAPI_TEST_SRCS),$(OPENSSL_LIBS),1))
 .PHONY: test
 test: test-foundation test-netsetup test-hev test-app test-cfapi
 
+# -------------------------------------------------------------- benchmarks
+
+# tests/bench_core.c: CPU/memory micro-benchmarks of the hot paths, built with
+# the release flags (-O2, no sanitizers) and the release objects of the
+# modules it exercises. No OpenSSL; health_trace.c is not linked (its pure
+# parser, ws_trace_parse, is in health.c). Prints CSV on stdout.
+BENCH_SRCS := $(FOUNDATION_SRCS) $(NETSETUP_SRCS) src/health.c tests/bench_core.c
+BENCH_BIN  := $(BUILD_DIR)/bench-core
+
+.PHONY: bench
+$(BENCH_BIN): $(patsubst %.c,$(REL_OBJ_DIR)/%.o,$(sort $(BENCH_SRCS)))
+	@mkdir -p $(dir $@)
+	$(CC) $(REL_LDFLAGS) -o $@ $^ -lpthread
+
+bench: $(BENCH_BIN)
+	$<
+
 # ---------------------------------------------------------- static checks
 
 ANALYZE_SRCS ?= $(SRCS)
@@ -234,6 +255,69 @@ $(CHECK_DIR)/headers/%.ok: % $(CHECK_FLAGS_STAMP)
 	@$(CC) -std=c11 -Wall -Wextra -Werror -Wpedantic -Iinclude -x c -fsyntax-only $<
 	@$(CC) $(BASE_CFLAGS) -x c -fsyntax-only -MMD -MP -MF $@.d -MT $@ $<
 	@touch $@
+
+# ----------------------------------------------------- architecture gates
+
+# `make check-arch` turns architecture rules into failing builds. Unlike the
+# stamped checks above these are cheap greps and always rerun.
+#
+# $(call strip_c,<file>) leaves the file's C code in the shell variable $code,
+# without comments (cc -fpreprocessed only removes them) and without
+# string/character literals, so prose and messages such as "exec: no command"
+# never trigger a rule. One alternation: the leftmost literal wins. -w keeps
+# the compiler's #if/#else warnings out; a compiler failure aborts the check
+# instead of letting it pass on empty input.
+strip_c = code=$$($(CC) -w -fpreprocessed -dD -E -x c $(1)) || { echo "cannot preprocess $(1)" >&2; exit 1; }; \
+          code=$$(printf '%s\n' "$$code" | sed -E "s/\"([^\"\\\\]|\\\\.)*\"|'([^'\\\\]|\\\\.)+'//g")
+
+BANNED_CALLS := strcpy|strcat|sprintf|vsprintf|gets|atoi|strtok|system|popen
+EXEC_CALLS   := execve|execl|execle|execlp|execv|execvp|execvpe|fexecve
+# A call: the name as a whole identifier, optional blanks, then '('.
+CALL_RE       = (^|[^[:alnum:]_])($(1))[[:space:]]*\(
+EXEC_ALLOWED := src/hev.c
+# Pure codec: no file, socket or process I/O.
+PURE_SRCS    := src/cfapi_types.c
+IO_CALLS     := open|read|write|connect|send|recv|socket
+# Only these sources may include OpenSSL (the ones that link it).
+OPENSSL_ALLOWED := src/cfapi_tls.c src/identity.c
+
+.PHONY: check-banned check-layering check-policy check-arch
+check-arch: check-banned check-layering check-policy
+
+# Unsafe libc calls anywhere in src/, and exec* outside src/hev.c.
+check-banned:
+	@fail=0; \
+	for f in $(SRCS); do \
+	  $(call strip_c,$$f); \
+	  hits=$$(printf '%s\n' "$$code" | grep -E '$(call CALL_RE,$(BANNED_CALLS))'); \
+	  if [ -n "$$hits" ]; then printf 'BANNED  %s: %s\n' "$$f" "$$hits" >&2; fail=1; fi; \
+	  case " $(EXEC_ALLOWED) " in *" $$f "*) continue;; esac; \
+	  hits=$$(printf '%s\n' "$$code" | grep -E '$(call CALL_RE,$(EXEC_CALLS))'); \
+	  if [ -n "$$hits" ]; then printf 'BANNED  %s: exec outside $(EXEC_ALLOWED): %s\n' "$$f" "$$hits" >&2; fail=1; fi; \
+	done; \
+	if [ $$fail -ne 0 ]; then echo "check-banned: FAILED" >&2; exit 1; fi; \
+	echo "check-banned: ok ($(words $(SRCS)) sources)"
+
+# OpenSSL is confined to the TLS and identity modules; the codec does no I/O.
+check-layering:
+	@fail=0; \
+	for f in $(SRCS) $(HEADERS); do \
+	  case " $(OPENSSL_ALLOWED) " in *" $$f "*) continue;; esac; \
+	  $(call strip_c,$$f); \
+	  if printf '%s\n' "$$code" | grep -Eq '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]openssl/'; then \
+	    echo "LAYERING $$f: includes <openssl/...>; only $(OPENSSL_ALLOWED) may" >&2; fail=1; fi; \
+	done; \
+	for f in $(PURE_SRCS); do \
+	  $(call strip_c,$$f); \
+	  hits=$$(printf '%s\n' "$$code" | grep -E '$(call CALL_RE,$(IO_CALLS))'); \
+	  if [ -n "$$hits" ]; then printf 'LAYERING %s: pure codec performs I/O: %s\n' "$$f" "$$hits" >&2; fail=1; fi; \
+	done; \
+	if [ $$fail -ne 0 ]; then echo "check-layering: FAILED" >&2; exit 1; fi; \
+	echo "check-layering: ok"
+
+# Repository policy (.dockerignore, pins, compose hardening); see tools/check_policy.py.
+check-policy:
+	python3 tools/check_policy.py
 
 .PHONY: clean
 clean:

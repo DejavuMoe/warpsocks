@@ -2,6 +2,7 @@
 #include "ws_json.h"
 
 #include <errno.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -183,7 +184,12 @@ static int parse_string(parser_t *ps, char **out, size_t *out_len) {
     size_t i = ps->pos + 1, end, o = 0;
     char *buf;
 
-    for (end = i;; end++) {
+    /*
+     * Find the closing quote in one forward pass: every byte is visited at
+     * most once, and a backslash skips the character it escapes.
+     */
+    end = i;
+    for (;;) {
         if (end >= ps->len) {
             fail_at(ps, ps->len, "unterminated string");
             return -1;
@@ -191,13 +197,7 @@ static int parse_string(parser_t *ps, char **out, size_t *out_len) {
         if (src[end] == '"') {
             break;
         }
-        if (src[end] == '\\') {
-            end++; /* the escaped character cannot close the string */
-            if (end >= ps->len) {
-                fail_at(ps, ps->len, "unterminated string");
-                return -1;
-            }
-        }
+        end += src[end] == '\\' ? 2 : 1; /* the escaped character cannot close the string */
     }
     buf = malloc(end - i + 1);
     if (buf == NULL) {
@@ -275,8 +275,20 @@ static int parse_string(parser_t *ps, char **out, size_t *out_len) {
             }
             o += n;
         } else if (c < 0x80) {
-            buf[o++] = (char)c;
-            i++;
+            /* Copy the whole run of plain ASCII at once. */
+            size_t run = i + 1;
+
+            while (run < end) {
+                unsigned char r = (unsigned char)src[run];
+
+                if (r < 0x20 || r >= 0x80 || r == '\\') {
+                    break;
+                }
+                run++;
+            }
+            memcpy(buf + o, src + i, run - i);
+            o += run - i;
+            i = run;
         } else {
             size_t n = ws_utf8_decode(src + i, end - i, NULL);
 
@@ -906,25 +918,62 @@ int ws_json_obj_set_null(ws_json_t *obj, const char *key) {
 
 /* ==================================================================== writer */
 
+/*
+ * Bytes that ws_json_write_string copies verbatim: printable ASCII except
+ * '"', '\\' and the HTML-sensitive '<', '>', '&'.
+ */
+static bool json_plain_byte(unsigned char c) {
+    return c >= 0x20 && c < 0x80 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&';
+}
+
+/* Bytes still available before the buffer reaches its cap. */
+static size_t buf_room(const ws_buf_t *out) {
+    size_t limit = out->max_cap == 0 ? WS_BUF_DEFAULT_MAX : out->max_cap;
+
+    if (limit > WS_BUF_HARD_MAX) {
+        limit = WS_BUF_HARD_MAX;
+    }
+    return out->len >= limit ? 0 : limit - out->len;
+}
+
 /* Go's encoding/json string encoder with its default HTML escaping. */
 int ws_json_write_string(ws_buf_t *out, const char *s, size_t len) {
     static const char hex[] = "0123456789abcdef";
     size_t i = 0;
 
-    (void)ws_buf_append_char(out, '"');
+    /*
+     * The output is never shorter than the input plus the quotes, so one
+     * reservation covers the common all-plain string. It is only a hint:
+     * when it would not fit, the appends below fail exactly where they
+     * would have without it.
+     */
+    if (!out->oom && len <= SIZE_MAX - 2 && len + 2 <= buf_room(out)) {
+        (void)ws_buf_reserve(out, len + 2);
+    }
+    (void)ws_buf_append(out, "\"", 1);
     while (i < len && !out->oom) {
         unsigned char c = (unsigned char)s[i];
         const char *named = NULL;
 
+        if (json_plain_byte(c)) {
+            size_t run = i + 1;
+
+            while (run < len && json_plain_byte((unsigned char)s[run])) {
+                run++;
+            }
+            (void)ws_buf_append(out, s + i, run - i);
+            i = run;
+            continue;
+        }
         if (c >= 0x80) {
             uint32_t cp = 0;
             size_t n = ws_utf8_decode(s + i, len - i, &cp);
 
             if (n == 0) {
-                (void)ws_buf_append_str(out, "\\ufffd");
+                (void)ws_buf_append(out, "\\ufffd", 6);
                 i++;
             } else if (cp == 0x2028 || cp == 0x2029) {
-                (void)ws_buf_append_str(out, cp == 0x2028 ? "\\u2028" : "\\u2029");
+                (void)ws_buf_append(out, cp == 0x2028 ? "\\u2028" : "\\u2029", 6);
                 i += n;
             } else {
                 (void)ws_buf_append(out, s + i, n);
@@ -958,76 +1007,129 @@ int ws_json_write_string(ws_buf_t *out, const char *s, size_t len) {
             break;
         }
         if (named != NULL) {
-            (void)ws_buf_append_str(out, named);
-        } else if (c < 0x20 || c == '<' || c == '>' || c == '&') {
+            (void)ws_buf_append(out, named, 2);
+        } else {
+            /* A control character or one of '<', '>', '&'. */
             char esc[6] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f]};
 
             (void)ws_buf_append(out, esc, sizeof esc);
-        } else {
-            (void)ws_buf_append_char(out, (char)c);
         }
         i++;
     }
-    (void)ws_buf_append_char(out, '"');
+    (void)ws_buf_append(out, "\"", 1);
     return out->oom ? -1 : 0;
 }
 
+/* Decimal text of v, like "%lld", without printf. */
+static int write_i64(ws_buf_t *out, int64_t v) {
+    char tmp[20];
+    size_t n = sizeof tmp;
+    /* Negate in unsigned arithmetic so INT64_MIN does not overflow. */
+    uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+
+    do {
+        tmp[--n] = (char)('0' + u % 10);
+        u /= 10;
+    } while (u != 0);
+    if (v < 0) {
+        tmp[--n] = '-';
+    }
+    return ws_buf_append(out, tmp + n, sizeof tmp - n);
+}
+
+static bool dbl_roundtrips(const char *tmp, double d) {
+    double parsed = strtod(tmp, NULL);
+
+    return memcmp(&parsed, &d, sizeof d) == 0;
+}
+
+/*
+ * The shortest "%.*g" text (precision 1..17, the first that reads back as
+ * the same double). For a normal double, DBL_DIG (15) guarantees that if any
+ * precision p <= 15 round-trips, "%.14e" does too and its mantissa is the
+ * p-digit text padded with zeros, so p is 15 minus those trailing zeros.
+ * That finds the answer with one or two formatting rounds instead of up to
+ * 17. Subnormals have less precision; they take the exhaustive search.
+ */
 static int write_double(ws_buf_t *out, double d) {
     char tmp[40];
-    int prec;
+    int prec, n;
 
     if (!isfinite(d)) {
         return -1;
     }
-    tmp[0] = '\0';
-    /* The shortest representation that reads back as the same double. */
-    for (prec = 1; prec <= 17; prec++) {
-        int n = snprintf(tmp, sizeof tmp, "%.*g", prec, d);
-
+    if (d == 0.0 || fabs(d) >= DBL_MIN) {
+        n = snprintf(tmp, sizeof tmp, "%.14e", d);
         if (n < 0 || (size_t)n >= sizeof tmp) {
             return -1;
         }
-        {
-            double parsed = strtod(tmp, NULL);
+        if (dbl_roundtrips(tmp, d)) {
+            const char *e = strchr(tmp, 'e');
+            const char *q = e;
 
-            if (memcmp(&parsed, &d, sizeof d) == 0) {
-                break;
+            prec = 15;
+            while (q != NULL && q > tmp && q[-1] == '0') {
+                q--;
+                prec--;
             }
+            /* prec >= 1: the leading digit of a nonzero mantissa is not 0; zero gives "0.000..." -> 1. */
+            if (prec < 1) {
+                prec = 1;
+            }
+        } else {
+            prec = 16;
+        }
+    } else {
+        prec = 1;
+    }
+    for (; prec <= 17; prec++) {
+        n = snprintf(tmp, sizeof tmp, "%.*g", prec, d);
+        if (n < 0 || (size_t)n >= sizeof tmp) {
+            return -1;
+        }
+        if (prec == 17 || dbl_roundtrips(tmp, d)) {
+            break;
         }
     }
-    return ws_buf_append_str(out, tmp);
+    return ws_buf_append(out, tmp, (size_t)n);
 }
 
+/* '\n' and 2*level spaces in one append. */
 static void write_newline(ws_buf_t *out, int level) {
-    int i;
+    size_t n = 1 + 2 * (size_t)level;
+    char *p;
 
-    (void)ws_buf_append_char(out, '\n');
-    for (i = 0; i < level; i++) {
-        (void)ws_buf_append(out, "  ", 2);
+    if (ws_buf_reserve(out, n) != 0) {
+        return;
     }
+    p = out->data + out->len;
+    p[0] = '\n';
+    memset(p + 1, ' ', n - 1);
+    out->len += n;
+    out->data[out->len] = '\0';
 }
 
 static int write_value(const ws_json_t *v, bool pretty, int level, ws_buf_t *out) {
     size_t i;
 
     if (v == NULL) {
-        return ws_buf_append_str(out, "null");
+        return ws_buf_append(out, "null", 4);
     }
     switch (v->type) {
     case WS_JSON_NULL:
-        return ws_buf_append_str(out, "null");
+        return ws_buf_append(out, "null", 4);
     case WS_JSON_BOOL:
-        return ws_buf_append_str(out, v->u.boolean ? "true" : "false");
+        return v->u.boolean ? ws_buf_append(out, "true", 4) : ws_buf_append(out, "false", 5);
     case WS_JSON_NUMBER:
         if (v->u.num.is_int) {
-            return ws_buf_appendf(out, "%lld", (long long)v->u.num.i64);
+            return write_i64(out, v->u.num.i64);
         }
         return write_double(out, v->u.num.f64);
     case WS_JSON_STRING:
         return ws_json_write_string(out, v->u.str.ptr == NULL ? "" : v->u.str.ptr, v->u.str.len);
     case WS_JSON_ARRAY:
         if (v->u.arr.len == 0) {
-            return ws_buf_append_str(out, "[]");
+            return ws_buf_append(out, "[]", 2);
         }
         (void)ws_buf_append_char(out, '[');
         for (i = 0; i < v->u.arr.len; i++) {
@@ -1047,7 +1149,7 @@ static int write_value(const ws_json_t *v, bool pretty, int level, ws_buf_t *out
         return ws_buf_append_char(out, ']');
     case WS_JSON_OBJECT:
         if (v->u.obj.len == 0) {
-            return ws_buf_append_str(out, "{}");
+            return ws_buf_append(out, "{}", 2);
         }
         (void)ws_buf_append_char(out, '{');
         for (i = 0; i < v->u.obj.len; i++) {
@@ -1060,7 +1162,7 @@ static int write_value(const ws_json_t *v, bool pretty, int level, ws_buf_t *out
                 write_newline(out, level + 1);
             }
             (void)ws_json_write_string(out, m->key, m->key_len);
-            (void)ws_buf_append_str(out, pretty ? ": " : ":");
+            (void)ws_buf_append(out, ": ", pretty ? 2 : 1);
             if (write_value(m->value, pretty, level + 1, out) != 0) {
                 return -1;
             }

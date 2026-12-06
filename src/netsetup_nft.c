@@ -157,20 +157,20 @@ static void put_expr(ws_nl_msg_t *m, const ws_nft_expr_desc_t *e) {
     (void)ws_nl_nest_begin(m, NFTA_LIST_ELEM | NLA_F_NESTED);
     switch (e->kind) {
     case WS_NFT_EXPR_META:
-        (void)ws_nl_put_strz(m, NFTA_EXPR_NAME, "meta");
+        (void)WS_NL_PUT_LIT(m, NFTA_EXPR_NAME, "meta");
         (void)ws_nl_nest_begin(m, NFTA_EXPR_DATA | NLA_F_NESTED);
         (void)ws_nl_put_be32(m, NFTA_META_KEY, e->meta_key);
         (void)ws_nl_put_be32(m, NFTA_META_DREG, e->reg);
         break;
     case WS_NFT_EXPR_CMP:
-        (void)ws_nl_put_strz(m, NFTA_EXPR_NAME, "cmp");
+        (void)WS_NL_PUT_LIT(m, NFTA_EXPR_NAME, "cmp");
         (void)ws_nl_nest_begin(m, NFTA_EXPR_DATA | NLA_F_NESTED);
         (void)ws_nl_put_be32(m, NFTA_CMP_SREG, e->reg);
         (void)ws_nl_put_be32(m, NFTA_CMP_OP, e->cmp_op);
         put_data_value(m, NFTA_CMP_DATA, e->data, e->data_len);
         break;
     case WS_NFT_EXPR_PAYLOAD_LOAD:
-        (void)ws_nl_put_strz(m, NFTA_EXPR_NAME, "payload");
+        (void)WS_NL_PUT_LIT(m, NFTA_EXPR_NAME, "payload");
         (void)ws_nl_nest_begin(m, NFTA_EXPR_DATA | NLA_F_NESTED);
         (void)ws_nl_put_be32(m, NFTA_PAYLOAD_DREG, e->reg);
         (void)ws_nl_put_be32(m, NFTA_PAYLOAD_BASE, e->base);
@@ -178,13 +178,13 @@ static void put_expr(ws_nl_msg_t *m, const ws_nft_expr_desc_t *e) {
         (void)ws_nl_put_be32(m, NFTA_PAYLOAD_LEN, e->len);
         break;
     case WS_NFT_EXPR_IMMEDIATE:
-        (void)ws_nl_put_strz(m, NFTA_EXPR_NAME, "immediate");
+        (void)WS_NL_PUT_LIT(m, NFTA_EXPR_NAME, "immediate");
         (void)ws_nl_nest_begin(m, NFTA_EXPR_DATA | NLA_F_NESTED);
         (void)ws_nl_put_be32(m, NFTA_IMMEDIATE_DREG, e->reg);
         put_data_value(m, NFTA_IMMEDIATE_DATA, e->data, e->data_len);
         break;
     case WS_NFT_EXPR_PAYLOAD_WRITE:
-        (void)ws_nl_put_strz(m, NFTA_EXPR_NAME, "payload");
+        (void)WS_NL_PUT_LIT(m, NFTA_EXPR_NAME, "payload");
         (void)ws_nl_nest_begin(m, NFTA_EXPR_DATA | NLA_F_NESTED);
         (void)ws_nl_put_be32(m, NFTA_PAYLOAD_SREG, e->reg);
         (void)ws_nl_put_be32(m, NFTA_PAYLOAD_BASE, e->base);
@@ -203,7 +203,7 @@ static void put_expr(ws_nl_msg_t *m, const ws_nft_expr_desc_t *e) {
 
 static void put_table(ws_nl_msg_t *m, uint32_t *seq) {
     nft_begin(m, NFT_TYPE(NFT_MSG_NEWTABLE), NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE, seq, NFPROTO_INET, 0);
-    (void)ws_nl_put_strz(m, NFTA_TABLE_NAME, WS_NFT_TABLE);
+    (void)WS_NL_PUT_LIT(m, NFTA_TABLE_NAME, WS_NFT_TABLE);
     (void)ws_nl_msg_end(m);
 }
 
@@ -213,20 +213,20 @@ static void put_table(ws_nl_msg_t *m, uint32_t *seq) {
  */
 static void put_chain(ws_nl_msg_t *m, uint32_t *seq, const char *name, uint32_t hooknum) {
     nft_begin(m, NFT_TYPE(NFT_MSG_NEWCHAIN), NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE, seq, NFPROTO_INET, 0);
-    (void)ws_nl_put_strz(m, NFTA_CHAIN_TABLE, WS_NFT_TABLE);
+    (void)WS_NL_PUT_LIT(m, NFTA_CHAIN_TABLE, WS_NFT_TABLE);
     (void)ws_nl_put_strz(m, NFTA_CHAIN_NAME, name);
     (void)ws_nl_nest_begin(m, NFTA_CHAIN_HOOK | NLA_F_NESTED);
     (void)ws_nl_put_be32(m, NFTA_HOOK_HOOKNUM, hooknum);
     (void)ws_nl_put_be32(m, NFTA_HOOK_PRIORITY, (uint32_t)NFT_PRIO_MANGLE);
     (void)ws_nl_nest_end(m);
-    (void)ws_nl_put_strz(m, NFTA_CHAIN_TYPE, "filter");
+    (void)WS_NL_PUT_LIT(m, NFTA_CHAIN_TYPE, "filter");
     (void)ws_nl_msg_end(m);
 }
 
 /* NFT_MSG_DELRULE with a chain and no handle deletes every rule of the chain. */
 static void put_flush(ws_nl_msg_t *m, uint32_t *seq, const char *chain) {
     nft_begin(m, NFT_TYPE(NFT_MSG_DELRULE), NLM_F_REQUEST | NLM_F_ACK, seq, NFPROTO_INET, 0);
-    (void)ws_nl_put_strz(m, NFTA_RULE_TABLE, WS_NFT_TABLE);
+    (void)WS_NL_PUT_LIT(m, NFTA_RULE_TABLE, WS_NFT_TABLE);
     (void)ws_nl_put_strz(m, NFTA_RULE_CHAIN, chain);
     (void)ws_nl_msg_end(m);
 }
@@ -236,7 +236,7 @@ static void put_rule(ws_nl_msg_t *m, uint32_t *seq, const char *chain, const ws_
 
     nft_begin(m, NFT_TYPE(NFT_MSG_NEWRULE), NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_APPEND, seq,
               NFPROTO_INET, 0);
-    (void)ws_nl_put_strz(m, NFTA_RULE_TABLE, WS_NFT_TABLE);
+    (void)WS_NL_PUT_LIT(m, NFTA_RULE_TABLE, WS_NFT_TABLE);
     (void)ws_nl_put_strz(m, NFTA_RULE_CHAIN, chain);
     (void)ws_nl_nest_begin(m, NFTA_RULE_EXPRESSIONS | NLA_F_NESTED);
     for (i = 0; i < WS_NFT_REWRITE_EXPRS; i++) {
@@ -281,7 +281,7 @@ int ws_nft_build_delete_batch(ws_nl_msg_t *m, uint32_t *seq) {
      * delete every table of the namespace.
      */
     nft_begin(m, NFT_TYPE(NFT_MSG_DELTABLE), NLM_F_REQUEST | NLM_F_ACK, seq, NFPROTO_INET, 0);
-    (void)ws_nl_put_strz(m, NFTA_TABLE_NAME, WS_NFT_TABLE);
+    (void)WS_NL_PUT_LIT(m, NFTA_TABLE_NAME, WS_NFT_TABLE);
     (void)ws_nl_msg_end(m);
     batch_mark(m, NFNL_MSG_BATCH_END, seq);
     return ws_nl_msg_ok(m) ? WS_OK : WS_ERR;
@@ -464,7 +464,7 @@ int ws_net_nft_rule_counts(ws_nft_chain_count_t *out, size_t out_cap, size_t *ou
     if (rc == 0 && ctx.count > 0) {
         ws_nl_msg_init(&m, buf, sizeof buf);
         nft_begin(&m, NFT_TYPE(NFT_MSG_GETRULE), NLM_F_REQUEST | NLM_F_DUMP, &s.seq, NFPROTO_INET, 0);
-        (void)ws_nl_put_strz(&m, NFTA_RULE_TABLE, WS_NFT_TABLE);
+        (void)WS_NL_PUT_LIT(&m, NFTA_RULE_TABLE, WS_NFT_TABLE);
         (void)ws_nl_msg_end(&m);
         rc = ws_nl_dump(&s, &m, rule_cb, &ctx, NULL, err, err_cap);
     }
