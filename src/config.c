@@ -175,6 +175,10 @@ static void read_secret(ws_buf_t *errs, const char *key, secret_t *out) {
         add_err(errs, "%s: path is too long", file_key);
         return;
     }
+    if (strstr(path, "..") != NULL) {
+        add_err(errs, "%s: path must not contain '..'", file_key);
+        return;
+    }
     ferr[0] = '\0';
     if (ws_read_file(path, WS_SECRET_FILE_MAX, &out->file, ferr, sizeof ferr) != 0) {
         add_err(errs, "%s: %s", file_key, ferr);

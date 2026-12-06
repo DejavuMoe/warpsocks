@@ -1044,6 +1044,11 @@ TEST(secret_file_errors) {
                  "SOCKS_USER and SOCKS_PASS must be set together");
     CHECK(strstr(g_err, "top") == NULL);
 
+    /* Path traversal in a *_FILE value is rejected before any open. */
+    set("SOCKS_PASS_FILE", "/run/secrets/../../etc/passwd");
+    EXPECT_ERROR("SOCKS_PASS_FILE: path must not contain '..'\n"
+                 "SOCKS_USER and SOCKS_PASS must be set together");
+
     /* Control characters inside a file are rejected like those in the variable. */
     (void)snprintf(path, sizeof path, "%s/multiline", dir);
     REQUIRE(write_file(path, "line1\nline2\n", 12) == 0);

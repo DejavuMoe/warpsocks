@@ -879,15 +879,46 @@ static void wait_text(int ms, char *buf, size_t cap) {
     }
 }
 
-int ws_hev_supervisor_run(ws_hev_supervisor_t *s, char *err, size_t err_cap) {
-    int64_t *fails;
-    size_t fail_count = 0;
-    size_t fail_cap;
-    int max_fails;
+/* Crash-loop bookkeeping: failure timestamps inside the sliding window. */
+typedef struct {
+    int64_t *fails; /* capacity max_fails */
+    size_t count;
+    size_t max_fails;
     int backoff_min;
-    int backoff_max;
-    int backoff;
+    int backoff; /* next restart delay in ms */
     int64_t window_ns;
+} sup_acct_t;
+
+/* hev ended (or never started) without being asked to: count the failure, then pick the next
+ * phase (SUP_CRASH_LOOP after max_fails inside the window, else SUP_BACKOFF). Returns rc. */
+static int sup_account_failure(sup_acct_t *a, int64_t start, char *err, size_t err_cap,
+                               hev_sup_phase_t *phase) {
+    int64_t now = ws_time_now_ns();
+
+    if (now - start > a->window_ns) {
+        a->count = 0;
+        a->backoff = a->backoff_min;
+    }
+    a->fails[a->count++] = now;
+    while (a->count > 0 && now - a->fails[0] > a->window_ns) {
+        memmove(a->fails, a->fails + 1, (a->count - 1) * sizeof *a->fails);
+        a->count--;
+    }
+    if (a->count >= a->max_fails) {
+        char last[WS_ERR_MAX];
+
+        (void)ws_str_copy(last, sizeof last, err == NULL || err[0] == '\0' ? "unknown error" : err);
+        *phase = SUP_CRASH_LOOP;
+        return ws_err_set(err, err_cap, "hev-socks5-server keeps crashing: last error: %s", last);
+    }
+    *phase = SUP_BACKOFF;
+    return WS_OK;
+}
+
+int ws_hev_supervisor_run(ws_hev_supervisor_t *s, char *err, size_t err_cap) {
+    sup_acct_t acct = {0};
+    int max_fails;
+    int backoff_max;
     int64_t start = 0;
     hev_sup_phase_t phase = SUP_STARTING;
     int rc = WS_OK;
@@ -896,18 +927,18 @@ int ws_hev_supervisor_run(ws_hev_supervisor_t *s, char *err, size_t err_cap) {
         return ws_err_set(err, err_cap, "invalid supervisor");
     }
     max_fails = s->max_fails < 1 ? 1 : s->max_fails;
-    backoff_min = s->backoff_min_ms < 0 ? 0 : s->backoff_min_ms;
-    backoff_max = s->backoff_max_ms < backoff_min ? backoff_min : s->backoff_max_ms;
-    window_ns = (int64_t)s->window_ms * 1000000;
-    if (window_ns < 0) {
-        window_ns = 0;
+    acct.max_fails = (size_t)max_fails;
+    acct.backoff_min = s->backoff_min_ms < 0 ? 0 : s->backoff_min_ms;
+    backoff_max = s->backoff_max_ms < acct.backoff_min ? acct.backoff_min : s->backoff_max_ms;
+    acct.window_ns = (int64_t)s->window_ms * 1000000;
+    if (acct.window_ns < 0) {
+        acct.window_ns = 0;
     }
-    fail_cap = (size_t)max_fails;
-    fails = calloc(fail_cap, sizeof *fails);
-    if (fails == NULL) {
+    acct.fails = calloc(acct.max_fails, sizeof *acct.fails);
+    if (acct.fails == NULL) {
         return ws_err_set(err, err_cap, "out of memory");
     }
-    backoff = backoff_min;
+    acct.backoff = acct.backoff_min;
     s->child_unreaped = false;
     while (phase != SUP_STOPPED && phase != SUP_CRASH_LOOP && phase != SUP_UNREAPED) {
         switch (phase) {
@@ -924,29 +955,7 @@ int ws_hev_supervisor_run(ws_hev_supervisor_t *s, char *err, size_t err_cap) {
                 phase = SUP_STOPPED;
                 break;
             }
-            /* hev ended (or never started) without being asked to: count it. */
-            {
-                int64_t now = ws_time_now_ns();
-
-                if (now - start > window_ns) {
-                    fail_count = 0;
-                    backoff = backoff_min;
-                }
-                fails[fail_count++] = now;
-                while (fail_count > 0 && now - fails[0] > window_ns) {
-                    memmove(fails, fails + 1, (fail_count - 1) * sizeof *fails);
-                    fail_count--;
-                }
-            }
-            if (fail_count >= (size_t)max_fails) {
-                char last[WS_ERR_MAX];
-
-                (void)ws_str_copy(last, sizeof last, err == NULL || err[0] == '\0' ? "unknown error" : err);
-                rc = ws_err_set(err, err_cap, "hev-socks5-server keeps crashing: last error: %s", last);
-                phase = SUP_CRASH_LOOP;
-                break;
-            }
-            phase = SUP_BACKOFF;
+            rc = sup_account_failure(&acct, start, err, err_cap, &phase);
             break;
         case SUP_RUNNING:
             /* run_once only reports it while it runs; returning to the loop here means it already ended. */
@@ -954,6 +963,8 @@ int ws_hev_supervisor_run(ws_hev_supervisor_t *s, char *err, size_t err_cap) {
             break;
         case SUP_BACKOFF: {
             char inbuf[32];
+
+            int backoff = acct.backoff;
 
             wait_text(backoff, inbuf, sizeof inbuf);
             ws_error("hev-socks5-server exited, restarting", "err=%s in=%s",
@@ -976,6 +987,7 @@ int ws_hev_supervisor_run(ws_hev_supervisor_t *s, char *err, size_t err_cap) {
                     backoff = backoff_max;
                 }
             }
+            acct.backoff = backoff;
             phase = SUP_STARTING;
             break;
         }
@@ -996,6 +1008,6 @@ int ws_hev_supervisor_run(ws_hev_supervisor_t *s, char *err, size_t err_cap) {
             err[0] = '\0';
         }
     }
-    free(fails);
+    free(acct.fails);
     return rc;
 }
