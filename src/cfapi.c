@@ -317,9 +317,8 @@ int ws_cfapi_fetch_access_jwt(const ws_cfapi_client_t *c, const char *team, cons
             rc = ws_err_set(err, cap, "access rejected the service token (HTTP 403): check ZT_CLIENT_ID/SECRET "
                             "and that a device enrollment rule with the Service Auth action includes it");
         } else if (resp.status < 300 || resp.status >= 400) {
-            const char *body = ws_buf_cstr(&resp.body);
-            rc = ws_err_set(err, cap, "access /warp: unexpected HTTP %d: %.200s%s", resp.status,
-                            body, resp.body.len > 200 ? "..." : "");
+            /* The body is not quoted: it may echo the service token or a JWT. */
+            rc = ws_err_set(err, cap, "access /warp: unexpected HTTP %d", resp.status);
         } else {
             rc = ws_cfapi_token_from_warp_url(resp.location, jwt_out, err, cap);
             if (rc < 0) rc = ws_err_prefix(err, cap, "access /warp redirect");

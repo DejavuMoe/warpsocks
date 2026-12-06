@@ -78,6 +78,13 @@
  *   healthcheck status register license unregister
  *   anything else   "unknown command \"<cmd>\"\n\n" + usage on stderr, exit 2
  *
+ * The operands of a known command are checked first, before the
+ * configuration is loaded or anything runs: "-h" or "--help" anywhere after
+ * the command prints WS_USAGE_TEXT to stdout (exit 0), and an operand the
+ * command does not take (every command but license takes none; license
+ * takes one) prints "unexpected argument \"<arg>\" for <cmd>\n\n" + usage on
+ * stderr, exit 2. So "unregister --help" never deregisters.
+ *
  * Except for help, version and diag, the configuration is loaded first; on
  * failure "configuration error:\n<errors>\n" goes to stderr and the exit
  * status is 2. The log level is then set, SIGINT and SIGTERM are routed to

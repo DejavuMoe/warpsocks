@@ -1,7 +1,9 @@
 #include "ws_cfapi.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
@@ -168,6 +170,31 @@ static int configure_tls(ws_tls_conn_t *c, const ws_tls_opts_t *opts)
     return 0;
 }
 
+/*
+ * insecure_skip_verify exists for tests against a loopback server: refuse
+ * it unless the connected peer really is local - 127.0.0.0/8, ::1, an
+ * IPv4-mapped 127.0.0.0/8, or a Unix-domain socket.
+ */
+static bool peer_is_local(int fd)
+{
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+    memset(&ss, 0, sizeof(ss));
+    if (getpeername(fd, (struct sockaddr *)&ss, &len) < 0) return false;
+    if (ss.ss_family == AF_UNIX) return true;
+    if (ss.ss_family == AF_INET && len >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *in = (const struct sockaddr_in *)&ss;
+        return (ntohl(in->sin_addr.s_addr) >> 24) == 127;
+    }
+    if (ss.ss_family == AF_INET6 && len >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)&ss;
+        const uint8_t *a = in6->sin6_addr.s6_addr;
+        if (IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr)) return true;
+        return IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr) && a[12] == 127;
+    }
+    return false;
+}
+
 int ws_tls_connect_fd(int fd, const ws_tls_opts_t *opts, int64_t deadline, const ws_stop_t *stop,
                       ws_tls_conn_t **out, char *err, size_t cap)
 {
@@ -176,6 +203,8 @@ int ws_tls_connect_fd(int fd, const ws_tls_opts_t *opts, int64_t deadline, const
     if (rc < 0) return rc;
     if (!opts || !opts->server_name || !*opts->server_name)
         return ws_err_set(err, cap, "tls handshake: missing server name");
+    if (opts->insecure_skip_verify && !peer_is_local(fd))
+        return ws_err_set(err, cap, "tls handshake: certificate verification may only be skipped for a loopback peer");
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0 || (!(flags & O_NONBLOCK) && fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0))
         return ws_err_set(err, cap, "tls handshake: cannot configure socket");
@@ -421,21 +450,33 @@ static int read_head(http_reader_t *r, ws_buf_t *line, size_t *budget, ws_http_r
 }
 
 /*
- * Reads size bytes (or up to the end of the stream) into body, keeping at
- * most limit bytes in total. Returns 1 once the limit is reached: the rest
- * of the body is not read at all (Go: io.LimitReader) - the connection is
- * closed after one round trip, so there is nothing to drain it for.
+ * A body larger than the caller's limit is an error, never a truncated
+ * success: a prefix that happens to be complete JSON would otherwise pass
+ * for the whole response. The partial body is wiped.
+ */
+static int body_too_large(http_reader_t *r, ws_buf_t *body, size_t limit)
+{
+    if (body->data) ws_zeroize(body->data, body->len);
+    ws_buf_reset(body);
+    return ws_err_set(r->err, r->err_cap, "http response: body exceeds %zu bytes", limit);
+}
+
+/*
+ * Reads size bytes (or, with to_eof, everything up to the end of the
+ * stream) into body. More than limit bytes in total is an error: a
+ * declared size over the limit is refused before anything is read, and a
+ * body that runs to the end of the stream must end within the limit.
  */
 static int read_body(http_reader_t *r, ws_buf_t *body, size_t limit, bool to_eof, size_t size)
 {
+    if (!to_eof && (body->len > limit || size > limit - body->len)) return body_too_large(r, body, limit);
     while (to_eof || size) {
-        if (body->len >= limit) return 1;
         int rc = refill(r);
         if (rc < 0) return rc;
         if (!rc) return to_eof ? 0 : bad_response(r, "truncated body");
         size_t n = r->end - r->start;
         if (!to_eof && n > size) n = size;
-        if (n > limit - body->len) n = limit - body->len;
+        if (body->len > limit || n > limit - body->len) return body_too_large(r, body, limit);
         if (ws_buf_append(body, r->data + r->start, n) < 0)
             return bad_response(r, "out of memory");
         r->start += n;
@@ -444,27 +485,42 @@ static int read_body(http_reader_t *r, ws_buf_t *body, size_t limit, bool to_eof
     return 0;
 }
 
+/*
+ * One line of chunk framing (a size line, a terminator or a trailer). Each
+ * line keeps its own limit, and all of them together draw on *framing, so
+ * many small chunks with long extensions cannot make the client read and
+ * scan unbounded framing for a small body.
+ */
+static int read_framing_line(http_reader_t *r, ws_buf_t *line, size_t line_limit, size_t *framing)
+{
+    size_t budget = line_limit;
+    int rc = read_line(r, line, &budget);
+    if (rc < 0) return rc;
+    if (line_limit - budget > *framing) return bad_response(r, "chunk framing exceeds its limit");
+    *framing -= line_limit - budget;
+    return 0;
+}
+
 static int read_chunked(http_reader_t *r, ws_buf_t *line, ws_buf_t *body, size_t limit)
 {
+    /* Framing may cost as much as the body itself, plus one head's worth for extensions and trailers. */
+    size_t framing = limit > SIZE_MAX - HTTP_HEAD_LIMIT ? SIZE_MAX : HTTP_HEAD_LIMIT + limit;
     for (;;) {
-        size_t budget = HTTP_HEAD_LIMIT;
-        int rc = read_line(r, line, &budget);
+        int rc = read_framing_line(r, line, HTTP_HEAD_LIMIT, &framing);
         if (rc < 0) return rc;
         const char *extension = strchr(ws_buf_cstr(line), ';');
         size_t n;
         if (!parse_size(line->data, extension ? (size_t)(extension - line->data) : line->len, 16, &n))
             return bad_response(r, "invalid chunk size");
         if (!n) {
-            budget = HTTP_HEAD_LIMIT;
-            while ((rc = read_line(r, line, &budget)) == 0 && line->len) {
+            while ((rc = read_framing_line(r, line, HTTP_HEAD_LIMIT, &framing)) == 0 && line->len) {
                 if (!strchr(line->data, ':')) return bad_response(r, "invalid trailer");
             }
             return rc;
         }
         rc = read_body(r, body, limit, false, n);
-        if (rc) return rc < 0 ? rc : 0; /* error, or the limit is reached: stop here */
-        budget = 2;
-        rc = read_line(r, line, &budget);
+        if (rc < 0) return rc;
+        rc = read_framing_line(r, line, 2, &framing);
         if (rc < 0) return rc;
         if (line->len) return bad_response(r, "invalid chunk terminator");
     }
@@ -533,7 +589,6 @@ int ws_http_roundtrip(ws_tls_conn_t *conn, const ws_http_req_t *req, int64_t dea
                 rc = read_body(&reader, &resp->body, limit, true, 0);
                 break;
             } /* no default: -Wswitch flags a mode added without a reader */
-            if (rc > 0) rc = 0;
         }
         ws_zeroize(reader.data, sizeof(reader.data));
     }

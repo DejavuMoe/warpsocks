@@ -131,11 +131,47 @@ TEST(api_error)
     CHECK(!ws_cf_is_rate_limited(&ae));
     ws_cf_api_err_format(&ae, msg, sizeof(msg));
     CHECK_STR(msg, "cloudflare api: HTTP 401: code 2016: unauthorized");
+    /*
+     * Phase 2 hardening (audit #1): a body without a JSON message is no
+     * longer quoted - it used to read "cloudflare api: HTTP 429: Too Many
+     * Requests", which also echoed whatever secret an error body carried.
+     */
     ws_cf_api_err_parse(429, "Too Many Requests", strlen("Too Many Requests"), &ae);
     CHECK(ws_cf_is_rate_limited(&ae));
     CHECK(!ws_cf_is_unauthorized(&ae));
     ws_cf_api_err_format(&ae, msg, sizeof(msg));
-    CHECK_STR(msg, "cloudflare api: HTTP 429: Too Many Requests");
+    CHECK_STR(msg, "cloudflare api: HTTP 429");
+    CHECK_STR(ae.body, "");
+}
+
+TEST(api_error_never_echoes_secrets)
+{
+    static const char jwt[] = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ3YXJwc29ja3MtdGVzdCJ9.c2lnbmF0dXJlLXNpZ25hdHVyZQ";
+    static const char license[] = "a1b2c3d4-e5f6a7b8-c9d0e1f2";
+    char body[512], msg[WS_ERR_MAX];
+    ws_cf_api_err_t ae;
+
+    /* A raw body that is not JSON: only the status remains. */
+    ws_cf_api_err_parse(400, jwt, strlen(jwt), &ae);
+    ws_cf_api_err_format(&ae, msg, sizeof(msg));
+    CHECK_STR(msg, "cloudflare api: HTTP 400");
+    CHECK_STR(ae.body, "");
+
+    /* A message that quotes a JWT and a license: the code stays, the secrets are redacted. */
+    int n = snprintf(body, sizeof(body),
+                     "{\"errors\":[{\"code\":1001,\"message\":\"bad token %s for license %s\\u0007\"}]}", jwt,
+                     license);
+    REQUIRE(n > 0 && (size_t)n < sizeof(body));
+    ws_cf_api_err_parse(403, body, (size_t)n, &ae);
+    ws_cf_api_err_format(&ae, msg, sizeof(msg));
+    CHECK_STR(msg, "cloudflare api: HTTP 403: code 1001: bad token [redacted].[redacted].[redacted] for license "
+                   "[redacted]?");
+    CHECK(strstr(msg, "eyJ") == NULL && strstr(msg, "a1b2c3d4") == NULL);
+
+    /* No message but a code: status and code only. */
+    ws_cf_api_err_parse(400, "{\"errors\":[{\"code\":7}]}", strlen("{\"errors\":[{\"code\":7}]}"), &ae);
+    ws_cf_api_err_format(&ae, msg, sizeof(msg));
+    CHECK_STR(msg, "cloudflare api: HTTP 400: code 7");
 }
 
 static void stale_api_err(ws_cf_api_err_t *ae)
@@ -336,7 +372,7 @@ TEST(port_list_drops_invalid_ports)
 TEST(api_error_is_bounded)
 {
     char long_text[5001], body[5200], err[WS_ERR_MAX];
-    memset(long_text, 'x', sizeof(long_text) - 1);
+    for (size_t k = 0; k + 1 < sizeof(long_text); ++k) long_text[k] = (k % 2) ? ' ' : 'x';
     long_text[sizeof(long_text) - 1] = '\0';
     int n = snprintf(body, sizeof(body), "{\"success\":false,\"errors\":[{\"code\":1,\"message\":\"%s\"}]}", long_text);
     REQUIRE(n > 0 && (size_t)n < sizeof(body));
@@ -346,8 +382,28 @@ TEST(api_error_is_bounded)
         ws_cf_api_err_parse(500, text, strlen(text), &ae);
         ws_cf_api_err_format(&ae, err, sizeof(err));
         CHECK(strlen(err) <= 300);
-        CHECK(ws_str_has_suffix(err, "..."));
+        CHECK(strstr(err, "xxxxxxxxxxxxxxxxxxxx") == NULL); /* no long run of server text survives */
+        /*
+         * Phase 2 hardening (audit #1): the raw body (i == 0) is no longer
+         * quoted, so only a JSON message (i == 1) is cut with "...".
+         */
+        if (i) CHECK(ws_str_has_suffix(err, "..."));
+        else CHECK_STR(err, "cloudflare api: HTTP 500");
     }
+}
+
+TEST(api_error_redacts_token_straddling_cut)
+{
+    char msg[300], body[400], err[WS_ERR_MAX];
+    memset(msg, ' ', 180);
+    memset(msg + 180, 'T', 60); /* token starts at byte 180, well inside the old 200-byte cut */
+    msg[240] = 0;
+    snprintf(body, sizeof(body), "{\"errors\":[{\"code\":1,\"message\":\"%s\"}]}", msg);
+    ws_cf_api_err_t ae;
+    ws_cf_api_err_parse(500, body, strlen(body), &ae);
+    ws_cf_api_err_format(&ae, err, sizeof(err));
+    CHECK(strstr(err, "TTTT") == NULL);
+    CHECK(strstr(err, "[redacted]") != NULL);
 }
 
 TEST(token_from_warp_url_does_not_echo_token)
@@ -541,6 +597,17 @@ static void handle(test_cf_server_t *server, SSL *ssl, const char *req, const ch
                  "0\r\n\r\n");
     } else if (!strncmp(req, "GET /http/te-case ", strlen("GET /http/te-case "))) {
         tls_send(ssl, "HTTP/1.1 200 OK\r\ntransfer-encoding: ChUnKeD\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+    } else if (!strncmp(req, "GET /http/length-big ", strlen("GET /http/length-big "))) {
+        tls_send(ssl, "HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n0123456789012345678901234567890123456789");
+    } else if (!strncmp(req, "GET /http/chunk-flood ", strlen("GET /http/chunk-flood "))) {
+        /* one-byte chunks, each under a 30000-byte extension: far more framing than payload */
+        static char ext[30000 + 16];
+        memset(ext, 'e', sizeof(ext));
+        memcpy(ext, "1;x=", 4);
+        memcpy(ext + 30000, "\r\na\r\n", 6);
+        tls_send(ssl, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        for (int i = 0; i < 4; ++i) tls_send(ssl, ext);
+        tls_send(ssl, "0\r\n\r\n");
     } else {
         unsigned n;
         char method[8], auth[64];
@@ -732,8 +799,13 @@ TEST(http_body_framing_and_tls_verification)
         ws_test_cf_server_stop(server);
         return;
     }
+    /*
+     * Phase 2 hardening (audit #9): /http/chunked (11 bytes) and /http/eof
+     * (12 bytes) exceed max_body 5. They used to succeed with the truncated
+     * prefix "abcde"; now they fail and the partial body is wiped.
+     */
     const struct { const char *path, *body; int rc; } cases[] = {
-        {"/http/chunked", "abcde", 0}, {"/http/eof", "abcde", 0},
+        {"/http/chunked", "", WS_ERR}, {"/http/eof", "", WS_ERR},
         {"/http/invalid", "", WS_ERR}, {"/http/short", "abc", WS_ERR}
     };
     char err[WS_ERR_MAX];
@@ -896,6 +968,86 @@ TEST(http_bodyless_responses_interim_heads_and_oversized_lengths)
         if (cases[i].err && !strstr(err, cases[i].err))
             ws_test_failf(__FILE__, __LINE__, "%s: error \"%s\", want \"%s\"", cases[i].path, err,
                           cases[i].err);
+    }
+    ws_test_cf_server_stop(server);
+}
+
+/*
+ * Audit #9 / #12: a body over max_body is an error, not a truncated
+ * success; a body of exactly max_body is fine; chunk framing has a
+ * cumulative budget, not only a per-line one.
+ */
+TEST(http_body_limit_is_an_error_and_framing_is_bounded)
+{
+    ws_cfapi_client_t c;
+    test_cf_server_t *server = ws_test_cf_server_start(&c);
+    REQUIRE(server);
+    uint16_t port;
+    const char *port_text = strrchr(c.zt_base_url, ':') + 1;
+    if (ws_parse_u16(port_text, strlen(port_text), &port) < 0) {
+        CHECK(false);
+        ws_test_cf_server_stop(server);
+        return;
+    }
+    const struct { const char *path; size_t max; const char *body, *err; int rc; } cases[] = {
+        {"/http/eof", 12, "abcdefghijkl", NULL, 0},       /* exactly the limit, then close_notify */
+        {"/http/eof", 11, "", "body exceeds 11 bytes", WS_ERR},
+        {"/http/chunked", 11, "abcdefghijk", NULL, 0},
+        {"/http/chunked", 10, "", "body exceeds 10 bytes", WS_ERR},
+        {"/http/length", 3, "xyz", NULL, 0},
+        {"/http/length-big", 32, "", "body exceeds 32 bytes", WS_ERR}, /* refused from the header alone */
+        /* budget 64 KiB + 32: two ~30 KB size lines fit, the third does not */
+        {"/http/chunk-flood", 32, "aa", "chunk framing exceeds its limit", WS_ERR},
+    };
+    char err[WS_ERR_MAX], body[64];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        err[0] = '\0';
+        int rc = http_get(&c, port, cases[i].path, cases[i].max, body, sizeof(body), err, sizeof(err));
+        if (rc != cases[i].rc)
+            ws_test_failf(__FILE__, __LINE__, "%s/%zu: rc %d, want %d (%s)", cases[i].path, cases[i].max, rc,
+                          cases[i].rc, err);
+        if (strcmp(body, cases[i].body))
+            ws_test_failf(__FILE__, __LINE__, "%s/%zu: body \"%s\", want \"%s\"", cases[i].path, cases[i].max,
+                          body, cases[i].body);
+        if (cases[i].err && !strstr(err, cases[i].err))
+            ws_test_failf(__FILE__, __LINE__, "%s/%zu: error \"%s\", want \"%s\"", cases[i].path, cases[i].max,
+                          err, cases[i].err);
+    }
+    ws_test_cf_server_stop(server);
+}
+
+/* Audit #13: skipping certificate verification needs a local peer. */
+TEST(tls_insecure_skip_verify_requires_a_loopback_peer)
+{
+    char err[WS_ERR_MAX] = "";
+    ws_tls_opts_t opts = {.server_name = "127.0.0.1", .insecure_skip_verify = true};
+    ws_tls_conn_t *conn = NULL;
+
+    /* No peer at all (getpeername fails): refused before any TLS byte is sent. */
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(fd >= 0);
+    CHECK_INT(ws_tls_connect_fd(fd, &opts, ws_deadline_after_ms(1000), NULL, &conn, err, sizeof(err)), WS_ERR);
+    CHECK(conn == NULL);
+    CHECK(strstr(err, "loopback peer") != NULL);
+    CHECK(close(fd) == 0);
+
+    /* A loopback server is accepted without a CA file. */
+    ws_cfapi_client_t c;
+    test_cf_server_t *server = ws_test_cf_server_start(&c);
+    REQUIRE(server);
+    uint16_t port;
+    const char *port_text = strrchr(c.zt_base_url, ':') + 1;
+    if (ws_parse_u16(port_text, strlen(port_text), &port) == 0) {
+        int64_t deadline = ws_deadline_after_ms(c.timeout_ms);
+        if (ws_tcp_dial("127.0.0.1", port, deadline, NULL, &fd, err, sizeof(err)) == 0) {
+            CHECK_INT(ws_tls_connect_fd(fd, &opts, deadline, NULL, &conn, err, sizeof(err)), 0);
+            if (conn) ws_tls_close(conn);
+            else (void)close(fd);
+        } else {
+            CHECK(false);
+        }
+    } else {
+        CHECK(false);
     }
     ws_test_cf_server_stop(server);
 }

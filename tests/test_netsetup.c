@@ -20,10 +20,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -662,6 +664,63 @@ TEST(write_resolv_conf_truncates_in_place) {
     CHECK(strstr(err, "/missing/resolv.conf: ") != NULL);
     memset(&dns[1], 0, sizeof dns[1]);
     CHECK(ws_net_write_resolv_conf_path(path, dns, 2, err, sizeof err) != 0);
+}
+
+/* Audit #2: only a regular file is truncated, and a failed write puts the old content back. */
+TEST(write_resolv_conf_refuses_non_regular_files_and_restores_on_failure) {
+    char path[4096], err[WS_ERR_MAX] = "";
+    static const char old[] = "nameserver 192.0.2.53\n";
+    ws_ip_t dns[2];
+    ws_buf_t b;
+    struct rlimit saved_lim, small;
+    struct sigaction ign, saved_sa;
+    int fd, rc;
+
+    dns[0] = ip_of("1.1.1.1");
+    dns[1] = ip_of("2606:4700:4700::1111");
+
+    /* A FIFO is refused at once (no blocking open, nothing written). */
+    REQUIRE(snprintf(path, sizeof path, "%s/resolv.fifo", ws_test_tmpdir()) > 0);
+    REQUIRE(mkfifo(path, 0600) == 0);
+    CHECK(ws_net_write_resolv_conf_path(path, dns, 2, err, sizeof err) != 0);
+    CHECK(strstr(err, "not a regular file") != NULL);
+    REQUIRE(unlink(path) == 0);
+
+    /* A directory cannot be opened for writing. */
+    REQUIRE(snprintf(path, sizeof path, "%s/resolv.dir", ws_test_tmpdir()) > 0);
+    REQUIRE(mkdir(path, 0700) == 0);
+    CHECK(ws_net_write_resolv_conf_path(path, dns, 2, err, sizeof err) != 0);
+    REQUIRE(rmdir(path) == 0);
+
+    /*
+     * A write that fails halfway (RLIMIT_FSIZE below the new content's
+     * size, SIGXFSZ ignored so write() returns EFBIG) must not leave the
+     * file empty or partial: the previous content is written back.
+     */
+    REQUIRE(snprintf(path, sizeof path, "%s/resolv.conf", ws_test_tmpdir()) > 0);
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    REQUIRE(fd >= 0);
+    CHECK(ws_write_all(fd, old, sizeof old - 1) == 0);
+    CHECK(close(fd) == 0);
+    REQUIRE(getrlimit(RLIMIT_FSIZE, &saved_lim) == 0);
+    memset(&ign, 0, sizeof ign);
+    ign.sa_handler = SIG_IGN;
+    (void)sigemptyset(&ign.sa_mask);
+    REQUIRE(sigaction(SIGXFSZ, &ign, &saved_sa) == 0);
+    small = saved_lim;
+    small.rlim_cur = 64; /* the rendered file is longer; the old one fits */
+    REQUIRE(setrlimit(RLIMIT_FSIZE, &small) == 0);
+    rc = ws_net_write_resolv_conf_path(path, dns, 2, err, sizeof err);
+    (void)setrlimit(RLIMIT_FSIZE, &saved_lim);
+    (void)sigaction(SIGXFSZ, &saved_sa, NULL);
+    CHECK(rc != 0);
+    CHECK(strstr(err, "write ") == err);
+    CHECK(strstr(err, "previous contents restored") != NULL);
+    ws_buf_init(&b, 0);
+    REQUIRE(ws_read_file(path, 4096, &b, err, sizeof err) == 0);
+    CHECK_STR(ws_buf_cstr(&b), old);
+    ws_buf_free(&b);
+    REQUIRE(unlink(path) == 0);
 }
 
 TEST(params_free_wipes_everything) {
@@ -3883,4 +3942,53 @@ TEST(kernel_net_phase_lifecycle) {
     CHECK_INT(ws_net_phase(net), WS_NET_EMPTY);
     CHECK(ws_net_current(net) == NULL);
     ws_net_close(net);
+}
+
+/*
+ * Audit #11: NLMSG_ERROR needs the whole struct nlmsgerr (code and the
+ * request's header); a zero code alone no longer settles a request. An
+ * empty NLMSG_DONE is still fine, a partial status field is not.
+ */
+TEST(txn_rejects_truncated_completion_messages) {
+    uint8_t buf[64];
+    ws_nl_msg_t m;
+    ws_nl_txn_t t;
+    struct nlmsghdr h;
+    int32_t zero = 0;
+
+    /* NLMSG_ERROR with a zero code but no echoed header. */
+    ws_nl_txn_init(&t, TEST_PORTID, NULL, NULL);
+    REQUIRE(ws_nl_txn_expect(&t, 21) == 0);
+    reply_init(&m, buf, sizeof buf);
+    (void)ws_nl_msg_begin(&m, NLMSG_ERROR, 0, 21);
+    (void)ws_nl_msg_put_raw(&m, &zero, sizeof zero);
+    (void)ws_nl_msg_end(&m);
+    REQUIRE(ws_nl_msg_ok(&m));
+    CHECK(ws_nl_txn_feed(&t, buf, m.len) == 0);
+    CHECK(ws_nl_txn_done(&t));
+    CHECK_INT(t.kerr, EBADMSG);
+
+    /* The complete ACK still settles cleanly. */
+    ws_nl_txn_init(&t, TEST_PORTID, NULL, NULL);
+    REQUIRE(ws_nl_txn_expect(&t, 22) == 0);
+    reply_init(&m, buf, sizeof buf);
+    put_error(&m, 22, 0, NULL, true);
+    CHECK(ws_nl_txn_feed(&t, buf, m.len) == 0);
+    CHECK(ws_nl_txn_done(&t));
+    CHECK_INT(t.kerr, 0);
+
+    /* NLMSG_DONE with a 2-byte payload: shorter than its int status. */
+    memset(buf, 0, sizeof buf);
+    memset(&h, 0, sizeof h);
+    h.nlmsg_len = (uint32_t)sizeof h + 2;
+    h.nlmsg_type = NLMSG_DONE;
+    h.nlmsg_flags = NLM_F_MULTI;
+    h.nlmsg_seq = 23;
+    h.nlmsg_pid = TEST_PORTID;
+    memcpy(buf, &h, sizeof h);
+    ws_nl_txn_init(&t, TEST_PORTID, NULL, NULL);
+    REQUIRE(ws_nl_txn_expect(&t, 23) == 0);
+    CHECK(ws_nl_txn_feed(&t, buf, sizeof h + 2) == 0);
+    CHECK(ws_nl_txn_done(&t));
+    CHECK_INT(t.kerr, EBADMSG);
 }

@@ -211,8 +211,8 @@ void ws_net_close(ws_net_t *n);
  * ignored only when the kernel error proves it cannot route IPv6 at all -
  * EAFNOSUPPORT, EOPNOTSUPP, ENOPROTOOPT or EPROTONOSUPPORT; the
  * disable_ipv6 sysctl alone is no proof, and a failed IPv6 guard otherwise
- * fails the apply); nftables; resolv.conf (a failure there is only a
- * warning).
+ * fails the apply); nftables; resolv.conf (a failure there fails the
+ * apply: DNS must not bypass the tunnel).
  *
  * The parameters and the rule plan are validated before the manager is
  * touched: such a failure keeps the previous phase (a READY tunnel stays
@@ -330,6 +330,7 @@ int ws_net_wg_stats(ws_wg_peer_stats_t *out, char *err, size_t err_cap);
  * The container's own global addresses (eth0 etc.): every address of every
  * link except "lo" and wg0 that is not loopback, link-local or multicast.
  * Stores up to out_cap of them and sets *out_count to the number stored.
+ * A failed link or address dump is an error (never an empty list).
  */
 int ws_net_local_addrs(ws_ip_t *out, size_t out_cap, size_t *out_count, char *err, size_t err_cap);
 
@@ -348,7 +349,10 @@ bool ws_net_ipv6_available(void);
 /*
  * Writes ws_net_render_resolv_conf() to /etc/resolv.conf, truncating in
  * place (the file is a bind mount: write-and-rename would fail). Does
- * nothing when n is 0.
+ * nothing when n is 0. The file must be a regular file; it is checked on
+ * the opened descriptor before anything is truncated. When it is readable,
+ * its previous contents are saved and written back if the truncation or
+ * the write fails, and the error says whether that restore worked.
  */
 int ws_net_write_resolv_conf(const ws_ip_t *dns, size_t n, char *err, size_t err_cap);
 

@@ -90,6 +90,10 @@ int ws_nl_put_u32(ws_nl_msg_t *m, uint16_t type, uint32_t v); /* host byte order
 int ws_nl_put_be32(ws_nl_msg_t *m, uint16_t type, uint32_t v); /* network byte order (nf_tables) */
 int ws_nl_put_str(ws_nl_msg_t *m, uint16_t type, const char *s);  /* without the NUL */
 int ws_nl_put_strz(ws_nl_msg_t *m, uint16_t type, const char *s); /* with the NUL */
+/* ws_nl_put_strz for s of known length len (s[len] must be the NUL). */
+int ws_nl_put_strz_len(ws_nl_msg_t *m, uint16_t type, const char *s, size_t len);
+/* ws_nl_put_strz for a string literal: its length is known at compile time. */
+#define WS_NL_PUT_LIT(m, type, lit) ws_nl_put_strz_len((m), (type), (lit), sizeof(lit) - 1)
 /* Opens a nested attribute; OR NLA_F_NESTED into type where the kernel wants it. */
 int ws_nl_nest_begin(ws_nl_msg_t *m, uint16_t type);
 /* Closes the innermost open nest; fails when it grew past 65535 bytes. */

@@ -11,11 +11,66 @@ void ws_cf_device_free(ws_cf_device_t *d)
     ws_zeroize(d, sizeof(*d));
 }
 
-static void truncate_text(char *out, const char *s, size_t len)
+#define API_ERR_TEXT_CUT 200 /* bytes of server text kept before "..." */
+#define API_ERR_SECRET_RUN 20 /* a run of token characters this long is redacted */
+
+static bool token_char(unsigned char c)
 {
-    size_t n = len > 200 ? 200 : len;
-    if (n) memcpy(out, s, n);
-    memcpy(out + n, len > 200 ? "..." : "", len > 200 ? 4 : 1);
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' ||
+           c == '=' || c == '_' || c == '-';
+}
+
+/*
+ * Copies at most API_ERR_TEXT_CUT bytes of a server-supplied message into
+ * out (WS_CF_ERR_TEXT_MAX bytes), made safe for logs and terminals: bytes
+ * outside printable ASCII become '?', and every run of at least
+ * API_ERR_SECRET_RUN base64/base64url characters - the shape of a bearer
+ * token, a JWT segment, a service-token secret or a license key - becomes
+ * "[redacted]". "..." marks a cut. The output never exceeds the input
+ * budget: "[redacted]" (10 bytes) replaces at least 20.
+ */
+static void sanitize_text(char *out, const char *s, size_t len)
+{
+    /*
+     * Redaction runs over the whole input and the cut applies to the
+     * sanitized output, so a token straddling the cut is never partly kept.
+     */
+    size_t i = 0, o = 0;
+    bool cut = false;
+    while (i < len) {
+        size_t run = i, add;
+        char tmp[10];
+        const char *src;
+        while (run < len && token_char((unsigned char)s[run])) ++run;
+        if (run - i >= API_ERR_SECRET_RUN) {
+            src = "[redacted]";
+            add = 10;
+            i = run;
+        } else if (run > i) {
+            src = s + i;
+            add = run - i;
+            i = run;
+        } else {
+            tmp[0] = (unsigned char)s[i] >= 0x20 && (unsigned char)s[i] < 0x7f ? s[i] : '?';
+            src = tmp;
+            add = 1;
+            ++i;
+        }
+        if (o + add > API_ERR_TEXT_CUT) {
+            add = API_ERR_TEXT_CUT - o;
+            memcpy(out + o, src, add);
+            o += add;
+            cut = true;
+            break;
+        }
+        memcpy(out + o, src, add);
+        o += add;
+    }
+    if (cut) {
+        memcpy(out + o, "...", 3);
+        o += 3;
+    }
+    out[o] = '\0';
 }
 
 void ws_cf_api_err_clear(ws_cf_api_err_t *err)
@@ -26,8 +81,12 @@ void ws_cf_api_err_clear(ws_cf_api_err_t *err)
 
 void ws_cf_api_err_parse(int status, const char *body, size_t len, ws_cf_api_err_t *out)
 {
+    /*
+     * The raw body is never kept: an error answer may echo a token, a JWT
+     * or a license key, and this error ends up in logs and on stderr. Only
+     * the status, the numeric code and a sanitized message survive.
+     */
     *out = (ws_cf_api_err_t){.is_api_err = true, .http_status = status};
-    truncate_text(out->body, body, len);
     ws_json_t *root;
     if (ws_json_parse(body, len, &root, NULL, 0) == 0) {
         const ws_json_t *first = ws_json_array_get(ws_json_obj_get(root, "errors"), 0);
@@ -36,7 +95,7 @@ void ws_cf_api_err_parse(int status, const char *body, size_t len, ws_cf_api_err
         const char *msg;
         size_t n;
         if (ws_json_as_str(ws_json_obj_get(first, "message"), &msg, &n) == 0)
-            truncate_text(out->message, msg, n);
+            sanitize_text(out->message, msg, n);
         ws_json_free(root);
     }
 }
@@ -45,8 +104,10 @@ void ws_cf_api_err_format(const ws_cf_api_err_t *e, char *buf, size_t cap)
 {
     if (e->message[0])
         ws_err_set(buf, cap, "cloudflare api: HTTP %d: code %d: %s", e->http_status, e->code, e->message);
+    else if (e->code)
+        ws_err_set(buf, cap, "cloudflare api: HTTP %d: code %d", e->http_status, e->code);
     else
-        ws_err_set(buf, cap, "cloudflare api: HTTP %d: %s", e->http_status, e->body);
+        ws_err_set(buf, cap, "cloudflare api: HTTP %d", e->http_status);
 }
 
 bool ws_cf_is_unauthorized(const ws_cf_api_err_t *e)

@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <sys/socket.h>
+#include <sys/stat.h>
 
 #include <linux/fib_rules.h>
 #include <linux/if_addr.h>
@@ -108,8 +109,12 @@ int ws_net_rule_plan(const ws_ip_t *local, size_t n_local, ws_rule_spec_t **out,
     return WS_OK;
 }
 
+/* Appends a string literal without strlen. */
+#define BUF_APPEND_LIT(b, lit) ws_buf_append((b), (lit), sizeof(lit) - 1)
+
 int ws_net_render_resolv_conf(const ws_ip_t *dns, size_t n, ws_buf_t *out) {
-    char ip[WS_IP_STR_MAX];
+    /* "nameserver " + address + "\n", formatted in place. */
+    char line[sizeof "nameserver " - 1 + WS_IP_STR_MAX + 1];
     size_t i;
 
     if (out == NULL || (n > 0 && dns == NULL)) {
@@ -120,14 +125,20 @@ int ws_net_render_resolv_conf(const ws_ip_t *dns, size_t n, ws_buf_t *out) {
             return WS_ERR;
         }
     }
-    (void)ws_buf_append_str(out, "# written by warpsocks: queries from the SOCKS server go through WARP\n");
+    (void)BUF_APPEND_LIT(out, "# written by warpsocks: queries from the SOCKS server go through WARP\n");
+    memcpy(line, "nameserver ", sizeof "nameserver " - 1);
     for (i = 0; i < n; i++) {
-        if (ws_ip_format(&dns[i], ip, sizeof ip) != 0) {
+        char *ip = line + sizeof "nameserver " - 1;
+        size_t len;
+
+        if (ws_ip_format(&dns[i], ip, WS_IP_STR_MAX) != 0) {
             return WS_ERR;
         }
-        (void)ws_buf_appendf(out, "nameserver %s\n", ip);
+        len = strlen(ip);
+        ip[len] = '\n';
+        (void)ws_buf_append(out, line, (size_t)(ip - line) + len + 1);
     }
-    (void)ws_buf_append_str(out, "options timeout:2 attempts:2\n");
+    (void)BUF_APPEND_LIT(out, "options timeout:2 attempts:2\n");
     return out->oom ? WS_ERR : WS_OK;
 }
 
@@ -184,6 +195,99 @@ static void format_go_ip(const uint8_t *ip, size_t n, char *buf, size_t cap) {
 
 /* ============================================================ resolv.conf */
 
+#define RESOLV_SNAPSHOT_MAX ((size_t)64 << 10) /* larger files are replaced without a copy */
+
+/* Reads the whole regular file fd (size bytes expected) from offset 0 into a new heap block. */
+static char *resolv_snapshot(int fd, off_t size, size_t *len_out) {
+    size_t cap, got = 0;
+    char *old;
+
+    *len_out = 0;
+    if (size < 0 || (uint64_t)size > RESOLV_SNAPSHOT_MAX) {
+        return NULL;
+    }
+    cap = (size_t)size + 1; /* one spare byte detects a file that grew meanwhile */
+    old = malloc(cap);
+    if (old == NULL) {
+        return NULL;
+    }
+    while (got < cap) {
+        ssize_t r = pread(fd, old + got, cap - got, (off_t)got);
+
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r < 0) {
+            free(old);
+            return NULL;
+        }
+        if (r == 0) {
+            break;
+        }
+        got += (size_t)r;
+    }
+    if (got == cap) {
+        free(old); /* changed under us: no trustworthy copy */
+        return NULL;
+    }
+    *len_out = got;
+    return old;
+}
+
+/* Puts old[0..len) back as the whole content of fd. */
+static int resolv_restore(int fd, const char *old, size_t len) {
+    if (ftruncate(fd, 0) != 0 || lseek(fd, 0, SEEK_SET) != 0) {
+        return -1;
+    }
+    return ws_write_all(fd, old, len);
+}
+
+/*
+ * Replaces the content of the open file fd (path is for messages) with b.
+ * fd must be a regular file; when it is readable its old content is saved
+ * first and put back if the truncation or the write fails.
+ */
+static int resolv_replace(int fd, const char *path, const ws_buf_t *b, char *err, size_t err_cap) {
+    struct stat st;
+    char eb[128];
+    char *old = NULL;
+    size_t old_len = 0;
+    int flags, saved, rc = WS_OK;
+
+    if (fstat(fd, &st) != 0) {
+        saved = errno;
+        return ws_err_set(err, err_cap, "stat %s: %s", path, ws_strerror(saved, eb, sizeof eb));
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return ws_err_set(err, err_cap, "write %s: not a regular file", path);
+    }
+    flags = fcntl(fd, F_GETFL);
+    if (flags < 0) {
+        saved = errno;
+        return ws_err_set(err, err_cap, "fcntl %s: %s", path, ws_strerror(saved, eb, sizeof eb));
+    }
+    if ((flags & O_ACCMODE) == O_RDWR) {
+        /* No trustworthy snapshot, no truncation: the old content stays intact. */
+        old = resolv_snapshot(fd, st.st_size, &old_len);
+        if (old == NULL) {
+            return ws_err_set(err, err_cap, "write %s: cannot save existing contents (unreadable or over %u bytes)",
+                              path, (unsigned)RESOLV_SNAPSHOT_MAX);
+        }
+    }
+    if (ftruncate(fd, 0) != 0 || ws_write_all(fd, b->data, b->len) != 0) {
+        const char *what = "previous contents not saved";
+
+        saved = errno;
+        if (old != NULL) {
+            what = resolv_restore(fd, old, old_len) == 0 ? "previous contents restored"
+                                                          : "previous contents could not be restored";
+        }
+        rc = ws_err_set(err, err_cap, "write %s: %s (%s)", path, ws_strerror(saved, eb, sizeof eb), what);
+    }
+    free(old);
+    return rc;
+}
+
 int ws_net_write_resolv_conf_path(const char *path, const ws_ip_t *dns, size_t n, char *err, size_t err_cap) {
     ws_buf_t b;
     char eb[128];
@@ -202,20 +306,26 @@ int ws_net_write_resolv_conf_path(const char *path, const ws_ip_t *dns, size_t n
     }
     /*
      * /etc/resolv.conf is a bind mount: truncating in place works, whereas
-     * write-and-rename would fail across the mount.
+     * write-and-rename would fail across the mount. So the file is opened
+     * without O_TRUNC, checked to be a regular file, and its contents are
+     * saved before it is truncated: a failed write then puts them back
+     * instead of leaving an empty or partial resolver configuration.
      */
     do {
-        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOCTTY | O_NONBLOCK, 0644);
     } while (fd < 0 && errno == EINTR);
+    saved = errno;
+    if (fd < 0 && saved == EACCES) {
+        /* Writable but not readable: no snapshot is possible. */
+        do {
+            fd = open(path, O_WRONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+        } while (fd < 0 && errno == EINTR);
+    }
     if (fd < 0) {
-        saved = errno;
         ws_buf_free(&b);
         return ws_err_set(err, err_cap, "open %s: %s", path, ws_strerror(saved, eb, sizeof eb));
     }
-    if (ws_write_all(fd, b.data, b.len) != 0) {
-        saved = errno;
-        rc = ws_err_set(err, err_cap, "write %s: %s", path, ws_strerror(saved, eb, sizeof eb));
-    }
+    rc = resolv_replace(fd, path, &b, err, err_cap);
     if (close(fd) != 0 && rc == WS_OK) {
         saved = errno;
         rc = ws_err_set(err, err_cap, "close %s: %s", path, ws_strerror(saved, eb, sizeof eb));
@@ -304,7 +414,7 @@ static int rt_link_add_wg(ws_nl_sock_t *rt, int mtu, int *kerr, char *err, size_
     ifi.ifi_family = AF_UNSPEC;
     rt_begin(&m, buf, sizeof buf, rt, RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, &ifi,
              sizeof ifi);
-    (void)ws_nl_put_strz(&m, IFLA_IFNAME, WS_WG_IFNAME);
+    (void)WS_NL_PUT_LIT(&m, IFLA_IFNAME, WS_WG_IFNAME);
     if (mtu > 0) {
         (void)ws_nl_put_u32(&m, IFLA_MTU, (uint32_t)mtu);
     }
@@ -992,17 +1102,19 @@ static bool rule_in_plan(const rule_info_t *r, const ws_rule_spec_t *plan, size_
  * listed in keep stay: a rebuild leaves those of addresses that are still
  * local in place, so replies to SOCKS clients keep their route throughout.
  */
+/* The address families whose rules and routes the tunnel owns. */
+static const uint8_t rt_families[] = {AF_INET, AF_INET6};
+
 static void delete_rules(ws_nl_sock_t *rt, unsigned what, const ws_rule_spec_t *keep, size_t n_keep) {
-    static const uint8_t families[] = {AF_INET, AF_INET6};
     size_t f;
 
-    for (f = 0; f < 2; f++) {
+    for (f = 0; f < sizeof rt_families; f++) {
         ws_buf_t recs;
         const uint8_t *p;
         size_t off = 0, len;
 
         ws_buf_init(&recs, DUMP_MAX_BYTES);
-        if (dump_rules(rt, families[f], &recs, NULL, 0) == 0) {
+        if (dump_rules(rt, rt_families[f], &recs, NULL, 0) == 0) {
             while (rec_next(&recs, &off, &p, &len)) {
                 rule_info_t r;
 
@@ -1021,20 +1133,19 @@ static void delete_rules(ws_nl_sock_t *rt, unsigned what, const ws_rule_spec_t *
 }
 
 static void delete_routes(ws_nl_sock_t *rt) {
-    static const uint8_t families[] = {AF_INET, AF_INET6};
     size_t f;
 
-    for (f = 0; f < 2; f++) {
+    for (f = 0; f < sizeof rt_families; f++) {
         ws_buf_t recs;
         const uint8_t *p;
         size_t off = 0, len;
 
         ws_buf_init(&recs, DUMP_MAX_BYTES);
-        if (dump_routes(rt, families[f], &recs, NULL, 0) == 0) {
+        if (dump_routes(rt, rt_families[f], &recs, NULL, 0) == 0) {
             while (rec_next(&recs, &off, &p, &len)) {
                 route_info_t r;
 
-                if (parse_route(p, len, &r) && route_in_table(&r, families[f], WS_ROUTE_TABLE)) {
+                if (parse_route(p, len, &r) && route_in_table(&r, rt_families[f], WS_ROUTE_TABLE)) {
                     rt_route_del(rt, &r);
                 }
             }
@@ -1358,9 +1469,13 @@ static int build_tunnel(ws_net_t *n, ws_net_params_t *p, const ws_rule_spec_t *p
     if (ws_nft_apply(&p->endpoint, p->has_reserved, p->reserved, err, err_cap) != 0) {
         return WS_ERR;
     }
-    werr[0] = '\0';
-    if (ws_net_write_resolv_conf(p->dns, p->dns_count, werr, sizeof werr) != 0) {
-        ws_warn("cannot write /etc/resolv.conf, DNS for SOCKS clients may bypass WARP", "err=%s", werr);
+    /*
+     * Without its resolv.conf the SOCKS server's DNS goes to the previous
+     * resolver, which may be a local forwarder outside the uid routing: a
+     * failure here fails the apply instead of letting DNS bypass WARP.
+     */
+    if (ws_net_write_resolv_conf(p->dns, p->dns_count, err, err_cap) != 0) {
+        return ws_err_prefix(err, err_cap, "resolv.conf");
     }
     return WS_OK;
 }
@@ -1573,8 +1688,15 @@ int ws_net_local_addrs(ws_ip_t *out, size_t out_cap, size_t *out_count, char *er
         ws_nl_close(&rt);
         return WS_ERR;
     }
-    if (dump_addrs(&rt, &addrs, NULL, 0) != 0) {
-        ws_buf_reset(&addrs); /* the Go version skipped links whose addresses it could not list */
+    /*
+     * A failed address dump is an error, not an empty list: a rebuild would
+     * otherwise drop the "from" rules that replies to SOCKS clients still need.
+     */
+    if (dump_addrs(&rt, &addrs, err, err_cap) != 0) {
+        ws_buf_free(&links);
+        ws_buf_free(&addrs);
+        ws_nl_close(&rt);
+        return ws_err_prefix(err, err_cap, "list addresses");
     }
     ws_nl_close(&rt);
 
