@@ -7,6 +7,7 @@
 #   make test-netsetup       netsetup plans            (no OpenSSL)
 #   make test-hev            hev + health              (no OpenSSL)
 #   make test-app            watchdog + app helpers    (no OpenSSL)
+#   make bench               core hot-path micro-benchmarks (tests/bench_core.c), CSV on stdout
 #   make test-cfapi          cfapi + identity          (needs OpenSSL)
 #   make analyze             gcc -fanalyzer over src/*.c
 #   make check-headers       every include/ws_*.h compiles on its own
@@ -202,6 +203,23 @@ $(eval $(call suite,cfapi,$(CFAPI_SRCS),$(CFAPI_TEST_SRCS),$(OPENSSL_LIBS),1))
 
 .PHONY: test
 test: test-foundation test-netsetup test-hev test-app test-cfapi
+
+# -------------------------------------------------------------- benchmarks
+
+# tests/bench_core.c: CPU/memory micro-benchmarks of the hot paths, built with
+# the release flags (-O2, no sanitizers) and the release objects of the
+# modules it exercises. No OpenSSL; health_trace.c is not linked (its pure
+# parser, ws_trace_parse, is in health.c). Prints CSV on stdout.
+BENCH_SRCS := $(FOUNDATION_SRCS) $(NETSETUP_SRCS) src/health.c tests/bench_core.c
+BENCH_BIN  := $(BUILD_DIR)/bench-core
+
+.PHONY: bench
+$(BENCH_BIN): $(patsubst %.c,$(REL_OBJ_DIR)/%.o,$(sort $(BENCH_SRCS)))
+	@mkdir -p $(dir $@)
+	$(CC) $(REL_LDFLAGS) -o $@ $^ -lpthread
+
+bench: $(BENCH_BIN)
+	$<
 
 # ---------------------------------------------------------- static checks
 
