@@ -18,10 +18,14 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#include <sys/socket.h>
+#include <sys/stat.h>
 
 #include <linux/fib_rules.h>
 #include <linux/if_addr.h>
@@ -39,9 +43,10 @@ struct ws_net {
     pthread_mutex_t mu; /* one netlink exchange at a time */
     ws_nl_sock_t rt;
     ws_nl_sock_t genl;
-    uint16_t wg_family; /* 0 = not resolved yet */
-    ws_net_params_t cur;
-    bool has_cur;
+    uint16_t wg_family;      /* valid only when wg_family_resolved */
+    bool wg_family_resolved; /* cleared whenever wg0 is recreated (the module may have been reloaded) */
+    _Atomic ws_net_phase_t phase; /* written only by net_transition() under mu; readable without it */
+    ws_net_params_t cur;     /* meaningful only in WS_NET_READY; wiped in every other phase */
 };
 
 /* ============================================================ pure plans */
@@ -104,8 +109,12 @@ int ws_net_rule_plan(const ws_ip_t *local, size_t n_local, ws_rule_spec_t **out,
     return WS_OK;
 }
 
+/* Appends a string literal without strlen. */
+#define BUF_APPEND_LIT(b, lit) ws_buf_append((b), (lit), sizeof(lit) - 1)
+
 int ws_net_render_resolv_conf(const ws_ip_t *dns, size_t n, ws_buf_t *out) {
-    char ip[WS_IP_STR_MAX];
+    /* "nameserver " + address + "\n", formatted in place. */
+    char line[sizeof "nameserver " - 1 + WS_IP_STR_MAX + 1];
     size_t i;
 
     if (out == NULL || (n > 0 && dns == NULL)) {
@@ -116,14 +125,20 @@ int ws_net_render_resolv_conf(const ws_ip_t *dns, size_t n, ws_buf_t *out) {
             return WS_ERR;
         }
     }
-    (void)ws_buf_append_str(out, "# written by warpsocks: queries from the SOCKS server go through WARP\n");
+    (void)BUF_APPEND_LIT(out, "# written by warpsocks: queries from the SOCKS server go through WARP\n");
+    memcpy(line, "nameserver ", sizeof "nameserver " - 1);
     for (i = 0; i < n; i++) {
-        if (ws_ip_format(&dns[i], ip, sizeof ip) != 0) {
+        char *ip = line + sizeof "nameserver " - 1;
+        size_t len;
+
+        if (ws_ip_format(&dns[i], ip, WS_IP_STR_MAX) != 0) {
             return WS_ERR;
         }
-        (void)ws_buf_appendf(out, "nameserver %s\n", ip);
+        len = strlen(ip);
+        ip[len] = '\n';
+        (void)ws_buf_append(out, line, (size_t)(ip - line) + len + 1);
     }
-    (void)ws_buf_append_str(out, "options timeout:2 attempts:2\n");
+    (void)BUF_APPEND_LIT(out, "options timeout:2 attempts:2\n");
     return out->oom ? WS_ERR : WS_OK;
 }
 
@@ -180,6 +195,99 @@ static void format_go_ip(const uint8_t *ip, size_t n, char *buf, size_t cap) {
 
 /* ============================================================ resolv.conf */
 
+#define RESOLV_SNAPSHOT_MAX ((size_t)64 << 10) /* larger files are replaced without a copy */
+
+/* Reads the whole regular file fd (size bytes expected) from offset 0 into a new heap block. */
+static char *resolv_snapshot(int fd, off_t size, size_t *len_out) {
+    size_t cap, got = 0;
+    char *old;
+
+    *len_out = 0;
+    if (size < 0 || (uint64_t)size > RESOLV_SNAPSHOT_MAX) {
+        return NULL;
+    }
+    cap = (size_t)size + 1; /* one spare byte detects a file that grew meanwhile */
+    old = malloc(cap);
+    if (old == NULL) {
+        return NULL;
+    }
+    while (got < cap) {
+        ssize_t r = pread(fd, old + got, cap - got, (off_t)got);
+
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r < 0) {
+            free(old);
+            return NULL;
+        }
+        if (r == 0) {
+            break;
+        }
+        got += (size_t)r;
+    }
+    if (got == cap) {
+        free(old); /* changed under us: no trustworthy copy */
+        return NULL;
+    }
+    *len_out = got;
+    return old;
+}
+
+/* Puts old[0..len) back as the whole content of fd. */
+static int resolv_restore(int fd, const char *old, size_t len) {
+    if (ftruncate(fd, 0) != 0 || lseek(fd, 0, SEEK_SET) != 0) {
+        return -1;
+    }
+    return ws_write_all(fd, old, len);
+}
+
+/*
+ * Replaces the content of the open file fd (path is for messages) with b.
+ * fd must be a regular file; when it is readable its old content is saved
+ * first and put back if the truncation or the write fails.
+ */
+static int resolv_replace(int fd, const char *path, const ws_buf_t *b, char *err, size_t err_cap) {
+    struct stat st;
+    char eb[128];
+    char *old = NULL;
+    size_t old_len = 0;
+    int flags, saved, rc = WS_OK;
+
+    if (fstat(fd, &st) != 0) {
+        saved = errno;
+        return ws_err_set(err, err_cap, "stat %s: %s", path, ws_strerror(saved, eb, sizeof eb));
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return ws_err_set(err, err_cap, "write %s: not a regular file", path);
+    }
+    flags = fcntl(fd, F_GETFL);
+    if (flags < 0) {
+        saved = errno;
+        return ws_err_set(err, err_cap, "fcntl %s: %s", path, ws_strerror(saved, eb, sizeof eb));
+    }
+    if ((flags & O_ACCMODE) == O_RDWR) {
+        /* No trustworthy snapshot, no truncation: the old content stays intact. */
+        old = resolv_snapshot(fd, st.st_size, &old_len);
+        if (old == NULL) {
+            return ws_err_set(err, err_cap, "write %s: cannot save existing contents (unreadable or over %u bytes)",
+                              path, (unsigned)RESOLV_SNAPSHOT_MAX);
+        }
+    }
+    if (ftruncate(fd, 0) != 0 || ws_write_all(fd, b->data, b->len) != 0) {
+        const char *what = "previous contents not saved";
+
+        saved = errno;
+        if (old != NULL) {
+            what = resolv_restore(fd, old, old_len) == 0 ? "previous contents restored"
+                                                          : "previous contents could not be restored";
+        }
+        rc = ws_err_set(err, err_cap, "write %s: %s (%s)", path, ws_strerror(saved, eb, sizeof eb), what);
+    }
+    free(old);
+    return rc;
+}
+
 int ws_net_write_resolv_conf_path(const char *path, const ws_ip_t *dns, size_t n, char *err, size_t err_cap) {
     ws_buf_t b;
     char eb[128];
@@ -198,20 +306,26 @@ int ws_net_write_resolv_conf_path(const char *path, const ws_ip_t *dns, size_t n
     }
     /*
      * /etc/resolv.conf is a bind mount: truncating in place works, whereas
-     * write-and-rename would fail across the mount.
+     * write-and-rename would fail across the mount. So the file is opened
+     * without O_TRUNC, checked to be a regular file, and its contents are
+     * saved before it is truncated: a failed write then puts them back
+     * instead of leaving an empty or partial resolver configuration.
      */
     do {
-        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOCTTY | O_NONBLOCK, 0644);
     } while (fd < 0 && errno == EINTR);
+    saved = errno;
+    if (fd < 0 && saved == EACCES) {
+        /* Writable but not readable: no snapshot is possible. */
+        do {
+            fd = open(path, O_WRONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+        } while (fd < 0 && errno == EINTR);
+    }
     if (fd < 0) {
-        saved = errno;
         ws_buf_free(&b);
         return ws_err_set(err, err_cap, "open %s: %s", path, ws_strerror(saved, eb, sizeof eb));
     }
-    if (ws_write_all(fd, b.data, b.len) != 0) {
-        saved = errno;
-        rc = ws_err_set(err, err_cap, "write %s: %s", path, ws_strerror(saved, eb, sizeof eb));
-    }
+    rc = resolv_replace(fd, path, &b, err, err_cap);
     if (close(fd) != 0 && rc == WS_OK) {
         saved = errno;
         rc = ws_err_set(err, err_cap, "close %s: %s", path, ws_strerror(saved, eb, sizeof eb));
@@ -300,7 +414,7 @@ static int rt_link_add_wg(ws_nl_sock_t *rt, int mtu, int *kerr, char *err, size_
     ifi.ifi_family = AF_UNSPEC;
     rt_begin(&m, buf, sizeof buf, rt, RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, &ifi,
              sizeof ifi);
-    (void)ws_nl_put_strz(&m, IFLA_IFNAME, WS_WG_IFNAME);
+    (void)WS_NL_PUT_LIT(&m, IFLA_IFNAME, WS_WG_IFNAME);
     if (mtu > 0) {
         (void)ws_nl_put_u32(&m, IFLA_MTU, (uint32_t)mtu);
     }
@@ -497,9 +611,11 @@ static int rt_rule_add(ws_nl_sock_t *rt, const ws_rule_spec_t *rs, uint8_t actio
  * Adds a rule that may be there already. The request carries NLM_F_EXCL,
  * and the kernel then compares every field: EEXIST means this very rule is
  * installed, which is what was asked for. So a rebuild that kept a rule in
- * place never ends up with two of it.
+ * place never ends up with two of it. On failure *kerr_out (when given) is
+ * the kernel's errno.
  */
-static int rt_rule_ensure(ws_nl_sock_t *rt, const ws_rule_spec_t *rs, uint8_t action, char *err, size_t err_cap) {
+static int rt_rule_ensure(ws_nl_sock_t *rt, const ws_rule_spec_t *rs, uint8_t action, int *kerr_out, char *err,
+                          size_t err_cap) {
     int kerr = 0;
 
     if (rt_rule_add(rt, rs, action, &kerr, err, err_cap) == 0) {
@@ -511,7 +627,36 @@ static int rt_rule_ensure(ws_nl_sock_t *rt, const ws_rule_spec_t *rs, uint8_t ac
         }
         return WS_OK;
     }
+    if (kerr_out != NULL) {
+        *kerr_out = kerr;
+    }
     return WS_ERR;
+}
+
+bool ws_net_errno_means_no_ipv6(int kerr) {
+    return kerr == EAFNOSUPPORT || kerr == EOPNOTSUPP || kerr == ENOPROTOOPT || kerr == EPROTONOSUPPORT;
+}
+
+bool ws_net_socket_errno_means_no_ipv6(int serr) { return serr == EAFNOSUPPORT || serr == EPROTONOSUPPORT; }
+
+bool ws_net_ipv6_absent(int kerr) {
+    int fd, serr;
+
+    if (!ws_net_errno_means_no_ipv6(kerr)) {
+        return false;
+    }
+    /*
+     * Independent probe: with IPv6 enabled but no IPV6_MULTIPLE_TABLES the
+     * rule add fails the same way, yet AF_INET6 sockets work and the guard
+     * is needed. Any probe outcome other than "no IPv6" fails closed.
+     */
+    fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd >= 0) {
+        (void)close(fd);
+        return false;
+    }
+    serr = errno;
+    return ws_net_socket_errno_means_no_ipv6(serr);
 }
 
 /* ------------------------------------------------------------------ dumps */
@@ -957,17 +1102,19 @@ static bool rule_in_plan(const rule_info_t *r, const ws_rule_spec_t *plan, size_
  * listed in keep stay: a rebuild leaves those of addresses that are still
  * local in place, so replies to SOCKS clients keep their route throughout.
  */
+/* The address families whose rules and routes the tunnel owns. */
+static const uint8_t rt_families[] = {AF_INET, AF_INET6};
+
 static void delete_rules(ws_nl_sock_t *rt, unsigned what, const ws_rule_spec_t *keep, size_t n_keep) {
-    static const uint8_t families[] = {AF_INET, AF_INET6};
     size_t f;
 
-    for (f = 0; f < 2; f++) {
+    for (f = 0; f < sizeof rt_families; f++) {
         ws_buf_t recs;
         const uint8_t *p;
         size_t off = 0, len;
 
         ws_buf_init(&recs, DUMP_MAX_BYTES);
-        if (dump_rules(rt, families[f], &recs, NULL, 0) == 0) {
+        if (dump_rules(rt, rt_families[f], &recs, NULL, 0) == 0) {
             while (rec_next(&recs, &off, &p, &len)) {
                 rule_info_t r;
 
@@ -986,20 +1133,19 @@ static void delete_rules(ws_nl_sock_t *rt, unsigned what, const ws_rule_spec_t *
 }
 
 static void delete_routes(ws_nl_sock_t *rt) {
-    static const uint8_t families[] = {AF_INET, AF_INET6};
     size_t f;
 
-    for (f = 0; f < 2; f++) {
+    for (f = 0; f < sizeof rt_families; f++) {
         ws_buf_t recs;
         const uint8_t *p;
         size_t off = 0, len;
 
         ws_buf_init(&recs, DUMP_MAX_BYTES);
-        if (dump_routes(rt, families[f], &recs, NULL, 0) == 0) {
+        if (dump_routes(rt, rt_families[f], &recs, NULL, 0) == 0) {
             while (rec_next(&recs, &off, &p, &len)) {
                 route_info_t r;
 
-                if (parse_route(p, len, &r) && route_in_table(&r, families[f], WS_ROUTE_TABLE)) {
+                if (parse_route(p, len, &r) && route_in_table(&r, rt_families[f], WS_ROUTE_TABLE)) {
                     rt_route_del(rt, &r);
                 }
             }
@@ -1062,7 +1208,8 @@ int ws_net_init(ws_net_t **out, char *err, size_t err_cap) {
      * when it can. It is asked again once wg0 exists, so a failure here
      * says nothing yet.
      */
-    (void)ws_wg_resolve_family(&n->genl, &n->wg_family, NULL, 0);
+    n->wg_family_resolved = ws_wg_resolve_family(&n->genl, &n->wg_family, NULL, 0) == 0;
+    atomic_store(&n->phase, WS_NET_EMPTY);
     *out = n;
     return WS_OK;
 
@@ -1085,8 +1232,90 @@ void ws_net_close(ws_net_t *n) {
     free(n);
 }
 
+/* ======================================================== phase machine */
+
+ws_net_phase_t ws_net_phase_next(ws_net_phase_t from, ws_net_event_t ev) {
+    switch (from) {
+    case WS_NET_EMPTY:
+    case WS_NET_GUARDED:
+    case WS_NET_READY:
+    case WS_NET_FAILED_CLOSED:
+        break;
+    default:
+        /* Unknown phase: only a teardown brings it back to a known state. */
+        return ev == WS_NET_EV_TEARDOWN ? WS_NET_EMPTY : WS_NET_FAILED_CLOSED;
+    }
+    switch (ev) {
+    case WS_NET_EV_APPLY_BEGIN:
+        /* A guard installed by an earlier apply is still there: rules are only removed by teardown. */
+        return from == WS_NET_EMPTY ? WS_NET_EMPTY : WS_NET_GUARDED;
+    case WS_NET_EV_GUARD_UP:
+        return WS_NET_GUARDED;
+    case WS_NET_EV_CONFIGURED:
+        /* Only a guarded rebuild (apply) or a ready tunnel (set_endpoint) can become ready. */
+        return (from == WS_NET_GUARDED || from == WS_NET_READY) ? WS_NET_READY : WS_NET_FAILED_CLOSED;
+    case WS_NET_EV_FAILED:
+        /* Without a guard there is nothing that blocks: say so instead of claiming "closed". */
+        return from == WS_NET_EMPTY ? WS_NET_EMPTY : WS_NET_FAILED_CLOSED;
+    case WS_NET_EV_TEARDOWN:
+        return WS_NET_EMPTY;
+    }
+    return WS_NET_FAILED_CLOSED; /* unknown event */
+}
+
+const char *ws_net_phase_name(ws_net_phase_t phase) {
+    switch (phase) {
+    case WS_NET_EMPTY:
+        return "empty";
+    case WS_NET_GUARDED:
+        return "guarded";
+    case WS_NET_READY:
+        return "ready";
+    case WS_NET_FAILED_CLOSED:
+        return "failed-closed";
+    }
+    return "unknown";
+}
+
+/*
+ * The only place that changes n->phase (called with n->mu held). cur is the
+ * set of parameters now in effect when the new phase is WS_NET_READY; in
+ * every other phase the stored copy is wiped, so ws_net_current() and
+ * ws_net_set_endpoint() can never work from a tunnel that is gone.
+ */
+static void net_transition(ws_net_t *n, ws_net_event_t ev, const ws_net_params_t *cur) {
+    ws_net_phase_t next = ws_net_phase_next(atomic_load(&n->phase), ev);
+
+    if (next == WS_NET_READY && cur == NULL) {
+        next = WS_NET_FAILED_CLOSED; /* "ready" without parameters cannot be served */
+    }
+    if (next == WS_NET_READY) {
+        if (cur != &n->cur) {
+            n->cur = *cur;
+        }
+    } else {
+        ws_zeroize(&n->cur, sizeof n->cur);
+    }
+    atomic_store(&n->phase, next);
+}
+
+/* Resolves the WireGuard generic netlink family once per wg0 incarnation. */
+static int ensure_wg_family(ws_net_t *n, char *err, size_t err_cap) {
+    if (!n->wg_family_resolved) {
+        if (ws_wg_resolve_family(&n->genl, &n->wg_family, err, err_cap) != 0) {
+            return WS_ERR;
+        }
+        n->wg_family_resolved = true;
+    }
+    return WS_OK;
+}
+
+ws_net_phase_t ws_net_phase(const ws_net_t *n) {
+    return n != NULL ? atomic_load(&n->phase) : WS_NET_EMPTY;
+}
+
 const ws_net_params_t *ws_net_current(const ws_net_t *n) {
-    return (n != NULL && n->has_cur) ? &n->cur : NULL;
+    return (n != NULL && atomic_load(&n->phase) == WS_NET_READY) ? &n->cur : NULL;
 }
 
 static int setup_routes(ws_net_t *n, int index, const ws_net_params_t *p, char *err, size_t err_cap) {
@@ -1126,14 +1355,24 @@ static int setup_guard(ws_net_t *n, char *err, size_t err_cap) {
 
     for (family = 4; family <= 6; family += 2) {
         ws_rule_spec_t rs;
+        int kerr = 0;
 
         memset(&rs, 0, sizeof rs);
         rs.priority = WS_PRIO_GUARD;
         rs.family = family;
         rs.uid = true;
-        if (rt_rule_ensure(&n->rt, &rs, FR_ACT_PROHIBIT, err, err_cap) != 0) {
-            if (family == 6 && ipv6_disabled()) {
-                continue; /* the namespace has no IPv6: nothing to protect */
+        if (rt_rule_ensure(&n->rt, &rs, FR_ACT_PROHIBIT, &kerr, err, err_cap) != 0) {
+            /*
+             * Fail closed: only an error that proves the kernel cannot route
+             * IPv6 lets the guard go. The disable_ipv6 sysctl does not prove
+             * it (it can read 1 on a namespace whose interfaces still have
+             * IPv6 addresses), and neither does an unreadable sysctl.
+             */
+            if (family == 6 && ws_net_ipv6_absent(kerr)) {
+                if (err != NULL && err_cap > 0) {
+                    err[0] = '\0';
+                }
+                continue;
             }
             return ws_err_prefix(err, err_cap, "fail-closed rule {Priority:%d Family:%d UID:true prohibit}",
                                  WS_PRIO_GUARD, family);
@@ -1148,12 +1387,17 @@ static int setup_rules(ws_net_t *n, const ws_rule_spec_t *plan, size_t count, bo
     size_t i;
 
     for (i = 0; i < count; i++) {
+        int kerr = 0;
+
         if (plan[i].uid != uid) {
             continue;
         }
-        if (rt_rule_ensure(&n->rt, &plan[i], FR_ACT_TO_TBL, err, err_cap) != 0) {
-            if (plan[i].family == 6 && ipv6_disabled()) {
-                continue; /* the namespace has no IPv6: nothing to protect */
+        if (rt_rule_ensure(&n->rt, &plan[i], FR_ACT_TO_TBL, &kerr, err, err_cap) != 0) {
+            if (plan[i].family == 6 && ws_net_ipv6_absent(kerr)) {
+                if (err != NULL && err_cap > 0) {
+                    err[0] = '\0';
+                }
+                continue; /* the kernel has no IPv6: nothing to route or protect */
             }
             return rule_error(&plan[i], err, err_cap);
         }
@@ -1162,7 +1406,7 @@ static int setup_rules(ws_net_t *n, const ws_rule_spec_t *plan, size_t count, bo
 }
 
 static int configure_wg(ws_net_t *n, const ws_net_params_t *p, char *err, size_t err_cap) {
-    if (n->wg_family == 0 && ws_wg_resolve_family(&n->genl, &n->wg_family, err, err_cap) != 0) {
+    if (ensure_wg_family(n, err, err_cap) != 0) {
         return ws_err_prefix(err, err_cap, "configure %s", WS_WG_IFNAME);
     }
     if (ws_wg_configure(&n->genl, n->wg_family, p, err, err_cap) != 0) {
@@ -1172,31 +1416,13 @@ static int configure_wg(ws_net_t *n, const ws_net_params_t *p, char *err, size_t
 }
 
 /*
- * p is the caller's private copy: egress_v6 is cleared in it when IPv6 turns out to be unusable.
- *
- * The SOCKS server may be running (a rebuild), and whatever it sends must
- * leave through wg0 or not at all. So before the old tunnel goes:
- *
- *   1. the fail-closed rules are (still) in place. From here on its uid
- *      cannot reach the main table, whatever happens to the uid rule,
- *      table 51820 or wg0 - also when this function fails halfway;
- *   2. the "from <address> lookup main" rules of the new plan are in
- *      place, so replies to SOCKS clients keep their route while the rest
- *      is rebuilt. They sort before the fail-closed rule.
- *
- * Only then the tunnel is removed (with the "from" rules of addresses
- * that are no longer local) and built again. Nothing here removes the
- * fail-closed rules; ws_net_teardown() does.
+ * Builds wg0, its routes, the uid rules and the nftables rules. The guard and
+ * the "from" rules are in place already; the old tunnel is gone.
  */
-static int rebuild_locked(ws_net_t *n, ws_net_params_t *p, const ws_rule_spec_t *plan, size_t count, char *err,
-                          size_t err_cap) {
+static int build_tunnel(ws_net_t *n, ws_net_params_t *p, const ws_rule_spec_t *plan, size_t count, char *err,
+                        size_t err_cap) {
     char text[WS_IP_STR_MAX], werr[WS_ERR_MAX];
     int index = 0, kerr = 0;
-
-    if (setup_guard(n, err, err_cap) != 0 || setup_rules(n, plan, count, false, err, err_cap) != 0) {
-        return WS_ERR; /* nothing was removed yet */
-    }
-    teardown_tunnel(n, RULES_TUNNEL | RULES_FROM, plan, count);
 
     if (rt_link_add_wg(&n->rt, p->mtu, &kerr, err, err_cap) != 0) {
         if (kerr == EOPNOTSUPP || kerr == ENODEV) {
@@ -1211,7 +1437,7 @@ static int rebuild_locked(ws_net_t *n, ws_net_params_t *p, const ws_rule_spec_t 
     }
 
     /* The module may have been loaded only now, or reloaded since the last apply. */
-    n->wg_family = 0;
+    n->wg_family_resolved = false;
     if (configure_wg(n, p, err, err_cap) != 0) {
         return WS_ERR;
     }
@@ -1243,29 +1469,72 @@ static int rebuild_locked(ws_net_t *n, ws_net_params_t *p, const ws_rule_spec_t 
     if (ws_nft_apply(&p->endpoint, p->has_reserved, p->reserved, err, err_cap) != 0) {
         return WS_ERR;
     }
-    werr[0] = '\0';
-    if (ws_net_write_resolv_conf(p->dns, p->dns_count, werr, sizeof werr) != 0) {
-        ws_warn("cannot write /etc/resolv.conf, DNS for SOCKS clients may bypass WARP", "err=%s", werr);
+    /*
+     * Without its resolv.conf the SOCKS server's DNS goes to the previous
+     * resolver, which may be a local forwarder outside the uid routing: a
+     * failure here fails the apply instead of letting DNS bypass WARP.
+     */
+    if (ws_net_write_resolv_conf(p->dns, p->dns_count, err, err_cap) != 0) {
+        return ws_err_prefix(err, err_cap, "resolv.conf");
     }
     return WS_OK;
 }
 
-static int apply_locked(ws_net_t *n, ws_net_params_t *p, char *err, size_t err_cap) {
-    ws_rule_spec_t *plan = NULL;
-    size_t count = 0;
+/*
+ * p is the caller's private copy: egress_v6 is cleared in it when IPv6 turns out to be unusable.
+ *
+ * The SOCKS server may be running (a rebuild), and whatever it sends must
+ * leave through wg0 or not at all. So before the old tunnel goes:
+ *
+ *   1. the fail-closed rules are (still) in place. From here on its uid
+ *      cannot reach the main table, whatever happens to the uid rule,
+ *      table 51820 or wg0 - also when this function fails halfway;
+ *   2. the "from <address> lookup main" rules of the new plan are in
+ *      place, so replies to SOCKS clients keep their route while the rest
+ *      is rebuilt. They sort before the fail-closed rule.
+ *
+ * Only then the tunnel is removed (with the "from" rules of addresses
+ * that are no longer local) and built again. Nothing here removes the
+ * fail-closed rules; ws_net_teardown() does.
+ *
+ * *mutated says whether the old tunnel was touched. A failure before that
+ * leaves it exactly as it was (the guard and "from" rules are only added).
+ * A failure after it removes whatever was built of the new tunnel - the uid
+ * rules at WS_PRIO_UID, the routes of table 51820 and wg0 - so a half
+ * configured tunnel (say, nftables failed after the uid rules went in)
+ * cannot carry traffic: the guard then answers for the uid.
+ */
+static int rebuild_locked(ws_net_t *n, ws_net_params_t *p, const ws_rule_spec_t *plan, size_t count,
+                          bool *mutated, char *err, size_t err_cap) {
     int rc;
 
-    /* Planned before anything is touched: an invalid address fails here, with the old tunnel intact. */
-    if (ws_net_rule_plan(p->local_addrs, p->local_count, &plan, &count) != 0) {
-        return ws_err_set(err, err_cap, "rules: invalid local address");
+    *mutated = false;
+    if (setup_guard(n, err, err_cap) != 0) {
+        return WS_ERR; /* nothing was removed yet */
     }
-    rc = rebuild_locked(n, p, plan, count, err, err_cap);
-    free(plan);
+    if (atomic_load(&n->phase) != WS_NET_READY) {
+        net_transition(n, WS_NET_EV_GUARD_UP, NULL); /* a READY tunnel stays READY until it is touched */
+    }
+    if (setup_rules(n, plan, count, false, err, err_cap) != 0) {
+        return WS_ERR; /* nothing was removed yet */
+    }
+    *mutated = true;
+    net_transition(n, WS_NET_EV_GUARD_UP, NULL); /* from here on the old tunnel and its parameters are gone */
+    teardown_tunnel(n, RULES_TUNNEL | RULES_FROM, plan, count);
+
+    rc = build_tunnel(n, p, plan, count, err, err_cap);
+    if (rc != WS_OK) {
+        /* Close the data path: no uid rule, no table-51820 route, no wg0. The guard and the replies stay. */
+        teardown_tunnel(n, RULES_TUNNEL, plan, count);
+    }
     return rc;
 }
 
 int ws_net_apply(ws_net_t *n, const ws_net_params_t *p, char *err, size_t err_cap) {
     ws_net_params_t cur;
+    ws_rule_spec_t *plan = NULL;
+    size_t count = 0;
+    bool mutated = false;
     int rc;
 
     if (n == NULL || p == NULL) {
@@ -1274,21 +1543,24 @@ int ws_net_apply(ws_net_t *n, const ws_net_params_t *p, char *err, size_t err_ca
     if (p->local_count > WS_NET_MAX_LOCAL_ADDRS || p->dns_count > WS_NET_MAX_DNS) {
         return ws_err_set(err, err_cap, "netsetup: too many addresses");
     }
+    /*
+     * Planned before the lock is taken and before anything is touched: an
+     * invalid address fails here, with the old tunnel and the phase intact
+     * (READY stays READY).
+     */
+    if (ws_net_rule_plan(p->local_addrs, p->local_count, &plan, &count) != 0) {
+        return ws_err_set(err, err_cap, "rules: invalid local address");
+    }
     cur = *p; /* p may be ws_net_current(n) itself */
     (void)pthread_mutex_lock(&n->mu);
-    /*
-     * The old parameters stop being "in effect" the moment the rebuild
-     * starts: if it fails, ws_net_current() and ws_net_set_endpoint() must
-     * not go on working with a tunnel that is no longer there.
-     */
-    n->has_cur = false;
-    ws_zeroize(&n->cur, sizeof n->cur);
-    rc = apply_locked(n, &cur, err, err_cap);
+    rc = rebuild_locked(n, &cur, plan, count, &mutated, err, err_cap);
     if (rc == WS_OK) {
-        n->cur = cur;
-        n->has_cur = true;
-    }
+        net_transition(n, WS_NET_EV_CONFIGURED, &cur);
+    } else if (mutated || atomic_load(&n->phase) != WS_NET_READY) {
+        net_transition(n, WS_NET_EV_FAILED, NULL);
+    } /* else: refused before the old tunnel was touched - still READY, parameters still current */
     (void)pthread_mutex_unlock(&n->mu);
+    free(plan);
     ws_zeroize(&cur, sizeof cur);
     return rc;
 }
@@ -1301,7 +1573,7 @@ int ws_net_set_endpoint(ws_net_t *n, const ws_endpoint_t *ep, char *err, size_t 
         return ws_err_set(err, err_cap, "netsetup: invalid argument");
     }
     (void)pthread_mutex_lock(&n->mu);
-    if (!n->has_cur) {
+    if (atomic_load(&n->phase) != WS_NET_READY) {
         (void)pthread_mutex_unlock(&n->mu);
         return ws_err_set(err, err_cap, "set endpoint: the tunnel is not configured");
     }
@@ -1310,7 +1582,7 @@ int ws_net_set_endpoint(ws_net_t *n, const ws_endpoint_t *ep, char *err, size_t 
     if (ws_nft_apply(&p.endpoint, p.has_reserved, p.reserved, err, err_cap) != 0) {
         goto out;
     }
-    if (n->wg_family == 0 && ws_wg_resolve_family(&n->genl, &n->wg_family, err, err_cap) != 0) {
+    if (ensure_wg_family(n, err, err_cap) != 0) {
         (void)ws_err_prefix(err, err_cap, "reset peer");
         goto out;
     }
@@ -1319,9 +1591,9 @@ int ws_net_set_endpoint(ws_net_t *n, const ws_endpoint_t *ep, char *err, size_t 
         goto out;
     }
     if (configure_wg(n, &p, err, err_cap) != 0) {
-        goto out;
+        goto out; /* stays READY with the old parameters, as before */
     }
-    n->cur = p;
+    net_transition(n, WS_NET_EV_CONFIGURED, &p);
     rc = WS_OK;
 
 out:
@@ -1337,7 +1609,7 @@ int ws_net_stats(ws_net_t *n, ws_wg_peer_stats_t *out, char *err, size_t err_cap
         return ws_err_set(err, err_cap, "netsetup: invalid argument");
     }
     (void)pthread_mutex_lock(&n->mu);
-    if (n->wg_family == 0 && ws_wg_resolve_family(&n->genl, &n->wg_family, err, err_cap) != 0) {
+    if (ensure_wg_family(n, err, err_cap) != 0) {
         memset(out, 0, sizeof *out);
         rc = WS_ERR;
     } else {
@@ -1358,8 +1630,18 @@ void ws_net_teardown(ws_net_t *n) {
      * here): once they are gone its uid would use the main table.
      */
     teardown_locked(n);
-    n->has_cur = false;
-    ws_zeroize(&n->cur, sizeof n->cur);
+    net_transition(n, WS_NET_EV_TEARDOWN, NULL);
+    (void)pthread_mutex_unlock(&n->mu);
+}
+
+void ws_net_teardown_keep_guard(ws_net_t *n) {
+    if (n == NULL) {
+        return;
+    }
+    (void)pthread_mutex_lock(&n->mu);
+    /* The tunnel (nftables, uid rules, table 51820, wg0) goes; the guard and the "from" rules stay. */
+    teardown_tunnel(n, RULES_TUNNEL, NULL, 0);
+    net_transition(n, WS_NET_EV_FAILED, NULL); /* EMPTY stays EMPTY (no guard known), else FAILED_CLOSED */
     (void)pthread_mutex_unlock(&n->mu);
 }
 
@@ -1406,8 +1688,15 @@ int ws_net_local_addrs(ws_ip_t *out, size_t out_cap, size_t *out_count, char *er
         ws_nl_close(&rt);
         return WS_ERR;
     }
-    if (dump_addrs(&rt, &addrs, NULL, 0) != 0) {
-        ws_buf_reset(&addrs); /* the Go version skipped links whose addresses it could not list */
+    /*
+     * A failed address dump is an error, not an empty list: a rebuild would
+     * otherwise drop the "from" rules that replies to SOCKS clients still need.
+     */
+    if (dump_addrs(&rt, &addrs, err, err_cap) != 0) {
+        ws_buf_free(&links);
+        ws_buf_free(&addrs);
+        ws_nl_close(&rt);
+        return ws_err_prefix(err, err_cap, "list addresses");
     }
     ws_nl_close(&rt);
 

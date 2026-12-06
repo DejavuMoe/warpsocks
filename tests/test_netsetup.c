@@ -20,10 +20,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -661,6 +664,63 @@ TEST(write_resolv_conf_truncates_in_place) {
     CHECK(strstr(err, "/missing/resolv.conf: ") != NULL);
     memset(&dns[1], 0, sizeof dns[1]);
     CHECK(ws_net_write_resolv_conf_path(path, dns, 2, err, sizeof err) != 0);
+}
+
+/* Audit #2: only a regular file is truncated, and a failed write puts the old content back. */
+TEST(write_resolv_conf_refuses_non_regular_files_and_restores_on_failure) {
+    char path[4096], err[WS_ERR_MAX] = "";
+    static const char old[] = "nameserver 192.0.2.53\n";
+    ws_ip_t dns[2];
+    ws_buf_t b;
+    struct rlimit saved_lim, small;
+    struct sigaction ign, saved_sa;
+    int fd, rc;
+
+    dns[0] = ip_of("1.1.1.1");
+    dns[1] = ip_of("2606:4700:4700::1111");
+
+    /* A FIFO is refused at once (no blocking open, nothing written). */
+    REQUIRE(snprintf(path, sizeof path, "%s/resolv.fifo", ws_test_tmpdir()) > 0);
+    REQUIRE(mkfifo(path, 0600) == 0);
+    CHECK(ws_net_write_resolv_conf_path(path, dns, 2, err, sizeof err) != 0);
+    CHECK(strstr(err, "not a regular file") != NULL);
+    REQUIRE(unlink(path) == 0);
+
+    /* A directory cannot be opened for writing. */
+    REQUIRE(snprintf(path, sizeof path, "%s/resolv.dir", ws_test_tmpdir()) > 0);
+    REQUIRE(mkdir(path, 0700) == 0);
+    CHECK(ws_net_write_resolv_conf_path(path, dns, 2, err, sizeof err) != 0);
+    REQUIRE(rmdir(path) == 0);
+
+    /*
+     * A write that fails halfway (RLIMIT_FSIZE below the new content's
+     * size, SIGXFSZ ignored so write() returns EFBIG) must not leave the
+     * file empty or partial: the previous content is written back.
+     */
+    REQUIRE(snprintf(path, sizeof path, "%s/resolv.conf", ws_test_tmpdir()) > 0);
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    REQUIRE(fd >= 0);
+    CHECK(ws_write_all(fd, old, sizeof old - 1) == 0);
+    CHECK(close(fd) == 0);
+    REQUIRE(getrlimit(RLIMIT_FSIZE, &saved_lim) == 0);
+    memset(&ign, 0, sizeof ign);
+    ign.sa_handler = SIG_IGN;
+    (void)sigemptyset(&ign.sa_mask);
+    REQUIRE(sigaction(SIGXFSZ, &ign, &saved_sa) == 0);
+    small = saved_lim;
+    small.rlim_cur = 64; /* the rendered file is longer; the old one fits */
+    REQUIRE(setrlimit(RLIMIT_FSIZE, &small) == 0);
+    rc = ws_net_write_resolv_conf_path(path, dns, 2, err, sizeof err);
+    (void)setrlimit(RLIMIT_FSIZE, &saved_lim);
+    (void)sigaction(SIGXFSZ, &saved_sa, NULL);
+    CHECK(rc != 0);
+    CHECK(strstr(err, "write ") == err);
+    CHECK(strstr(err, "previous contents restored") != NULL);
+    ws_buf_init(&b, 0);
+    REQUIRE(ws_read_file(path, 4096, &b, err, sizeof err) == 0);
+    CHECK_STR(ws_buf_cstr(&b), old);
+    ws_buf_free(&b);
+    REQUIRE(unlink(path) == 0);
 }
 
 TEST(params_free_wipes_everything) {
@@ -3391,16 +3451,18 @@ TEST(kernel_fail_closed_guard_survives_rebuild) {
     }
 
     /*
-     * A rebuild that fails before anything is removed: the plan is checked
-     * first. The tunnel stays as it was, but it is no longer "current".
+     * A rebuild that is refused before anything is touched: the plan is
+     * checked first. The tunnel stays exactly as it was and so does the
+     * phase: still READY, parameters still current, set_endpoint still works.
      */
     bad = p;
     memset(&bad.local_addrs[0], 0, sizeof bad.local_addrs[0]);
     err[0] = '\0';
     CHECK(ws_net_apply(net, &bad, err, sizeof err) != 0);
     CHECK_STR(err, "rules: invalid local address");
-    CHECK(ws_net_current(net) == NULL);
-    CHECK(ws_net_set_endpoint(net, &ep2, err, sizeof err) != 0);
+    CHECK(ws_net_current(net) != NULL);
+    CHECK_INT(ws_net_phase(net), WS_NET_READY);
+    CHECK(ws_net_set_endpoint(net, &ep2, err, sizeof err) == 0);
     CHECK(if_nametoindex("wg0") != 0);
     check_rules(__LINE__, true, 1, "90: from 10.123.0.2/32 lookup 254", 1);
     if (probe) {
@@ -3419,6 +3481,8 @@ TEST(kernel_fail_closed_guard_survives_rebuild) {
     CHECK(ws_net_apply(net, &bad, err, sizeof err) != 0);
     CHECK(strstr(err, "configure wg0") != NULL);
     CHECK(ws_net_current(net) == NULL); /* M7: not the parameters of the tunnel that is gone */
+    CHECK_INT(ws_net_phase(net), WS_NET_FAILED_CLOSED);
+    CHECK_INT(if_nametoindex("wg0"), 0); /* the half-configured tunnel was removed, not left to carry traffic */
     CHECK(ws_net_set_endpoint(net, &ep2, err, sizeof err) != 0);
     CHECK_STR(err, "set endpoint: the tunnel is not configured");
     text = diag_text();
@@ -3672,4 +3736,259 @@ out:
     }
     ws_nl_close(&mut);
     ws_nl_close(&s);
+}
+
+/* --------------------------------------------- SM-02: manager phase machine */
+
+TEST(net_phase_names) {
+    CHECK_STR(ws_net_phase_name(WS_NET_EMPTY), "empty");
+    CHECK_STR(ws_net_phase_name(WS_NET_GUARDED), "guarded");
+    CHECK_STR(ws_net_phase_name(WS_NET_READY), "ready");
+    CHECK_STR(ws_net_phase_name(WS_NET_FAILED_CLOSED), "failed-closed");
+    CHECK_STR(ws_net_phase_name((ws_net_phase_t)42), "unknown");
+    CHECK_INT(ws_net_phase(NULL), WS_NET_EMPTY);
+}
+
+TEST(net_phase_transition_table) {
+    static const struct {
+        ws_net_phase_t from;
+        ws_net_event_t ev;
+        ws_net_phase_t to;
+    } cases[] = {
+        /* apply begin: the old parameters stop being current; an old guard stays */
+        {WS_NET_EMPTY, WS_NET_EV_APPLY_BEGIN, WS_NET_EMPTY},
+        {WS_NET_READY, WS_NET_EV_APPLY_BEGIN, WS_NET_GUARDED},
+        {WS_NET_FAILED_CLOSED, WS_NET_EV_APPLY_BEGIN, WS_NET_GUARDED},
+        {WS_NET_GUARDED, WS_NET_EV_APPLY_BEGIN, WS_NET_GUARDED},
+        /* the guard comes up from anywhere */
+        {WS_NET_EMPTY, WS_NET_EV_GUARD_UP, WS_NET_GUARDED},
+        {WS_NET_GUARDED, WS_NET_EV_GUARD_UP, WS_NET_GUARDED},
+        {WS_NET_READY, WS_NET_EV_GUARD_UP, WS_NET_GUARDED},
+        {WS_NET_FAILED_CLOSED, WS_NET_EV_GUARD_UP, WS_NET_GUARDED},
+        /* success: only from a guarded rebuild or a ready tunnel (set_endpoint) */
+        {WS_NET_GUARDED, WS_NET_EV_CONFIGURED, WS_NET_READY},
+        {WS_NET_READY, WS_NET_EV_CONFIGURED, WS_NET_READY},
+        {WS_NET_EMPTY, WS_NET_EV_CONFIGURED, WS_NET_FAILED_CLOSED},
+        {WS_NET_FAILED_CLOSED, WS_NET_EV_CONFIGURED, WS_NET_FAILED_CLOSED},
+        /* failure: closed when a guard exists, empty when none ever came up */
+        {WS_NET_EMPTY, WS_NET_EV_FAILED, WS_NET_EMPTY},
+        {WS_NET_GUARDED, WS_NET_EV_FAILED, WS_NET_FAILED_CLOSED},
+        {WS_NET_READY, WS_NET_EV_FAILED, WS_NET_FAILED_CLOSED},
+        {WS_NET_FAILED_CLOSED, WS_NET_EV_FAILED, WS_NET_FAILED_CLOSED},
+        /* teardown always empties */
+        {WS_NET_EMPTY, WS_NET_EV_TEARDOWN, WS_NET_EMPTY},
+        {WS_NET_GUARDED, WS_NET_EV_TEARDOWN, WS_NET_EMPTY},
+        {WS_NET_READY, WS_NET_EV_TEARDOWN, WS_NET_EMPTY},
+        {WS_NET_FAILED_CLOSED, WS_NET_EV_TEARDOWN, WS_NET_EMPTY},
+        /* garbage never yields READY */
+        {(ws_net_phase_t)42, WS_NET_EV_CONFIGURED, WS_NET_FAILED_CLOSED},
+        {(ws_net_phase_t)42, WS_NET_EV_TEARDOWN, WS_NET_EMPTY},
+        {WS_NET_GUARDED, (ws_net_event_t)42, WS_NET_FAILED_CLOSED},
+    };
+    size_t i;
+
+    for (i = 0; i < ARRAY_LEN(cases); i++) {
+        ws_net_phase_t got = ws_net_phase_next(cases[i].from, cases[i].ev);
+        if (got != cases[i].to) {
+            ws_test_failf(__FILE__, __LINE__, "case %zu: %s --%d--> %s, want %s", i,
+                          ws_net_phase_name(cases[i].from), (int)cases[i].ev, ws_net_phase_name(got),
+                          ws_net_phase_name(cases[i].to));
+        }
+    }
+}
+
+TEST(net_phase_fail_closed_invariants_exhaustive) {
+    /* Over every reachable phase and every event: READY only via CONFIGURED, EMPTY never "closed" by itself. */
+    int from, ev;
+
+    for (from = WS_NET_EMPTY; from <= WS_NET_FAILED_CLOSED; from++) {
+        for (ev = WS_NET_EV_APPLY_BEGIN; ev <= WS_NET_EV_TEARDOWN; ev++) {
+            ws_net_phase_t to = ws_net_phase_next((ws_net_phase_t)from, (ws_net_event_t)ev);
+
+            CHECK(to >= WS_NET_EMPTY && to <= WS_NET_FAILED_CLOSED);
+            if (to == WS_NET_READY) {
+                CHECK_INT(ev, WS_NET_EV_CONFIGURED);
+                CHECK(from == WS_NET_GUARDED || from == WS_NET_READY);
+            }
+            if (from != WS_NET_EMPTY && ev != WS_NET_EV_TEARDOWN) {
+                CHECK(to != WS_NET_EMPTY); /* a guard, once up, is only removed by a teardown */
+            }
+        }
+    }
+}
+
+/* B2: a failed IPv6 guard is skipped only when the kernel error proves IPv6 is unavailable. */
+TEST(ipv6_guard_error_must_prove_no_ipv6) {
+    static const int proves[] = {EAFNOSUPPORT, EOPNOTSUPP, ENOPROTOOPT, EPROTONOSUPPORT};
+    static const int proves_not[] = {0, EPERM, EACCES, EINVAL, ENOMEM, ENOBUFS, EBUSY, ENOENT, EEXIST, EMSGSIZE, EIO};
+    size_t i;
+
+    for (i = 0; i < sizeof proves / sizeof proves[0]; i++) {
+        CHECK(ws_net_errno_means_no_ipv6(proves[i]));
+    }
+    for (i = 0; i < sizeof proves_not / sizeof proves_not[0]; i++) {
+        CHECK(!ws_net_errno_means_no_ipv6(proves_not[i])); /* fail closed */
+    }
+}
+
+/* An errno that qualifies is still not enough: the socket probe must agree that IPv6 is gone. */
+TEST(ipv6_absent_needs_independent_probe) {
+    static const int qualifying[] = {EAFNOSUPPORT, EOPNOTSUPP, ENOPROTOOPT, EPROTONOSUPPORT};
+    static const int not_qualifying[] = {0, EPERM, EINVAL, ENOMEM, EEXIST};
+    int fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    bool v6_works = fd >= 0;
+    size_t i;
+
+    if (fd >= 0) {
+        (void)close(fd);
+    }
+    CHECK(ws_net_socket_errno_means_no_ipv6(EAFNOSUPPORT));
+    CHECK(ws_net_socket_errno_means_no_ipv6(EPROTONOSUPPORT));
+    CHECK(!ws_net_socket_errno_means_no_ipv6(EACCES));
+    CHECK(!ws_net_socket_errno_means_no_ipv6(EMFILE));
+    for (i = 0; i < sizeof qualifying / sizeof qualifying[0]; i++) {
+        if (v6_works) {
+            CHECK(!ws_net_ipv6_absent(qualifying[i])); /* IPv6 enabled, no multiple tables: fail closed */
+        }
+    }
+    for (i = 0; i < sizeof not_qualifying / sizeof not_qualifying[0]; i++) {
+        CHECK(!ws_net_ipv6_absent(not_qualifying[i]));
+    }
+}
+
+TEST(net_manager_phase_without_privileges) {
+    ws_net_t *net = NULL;
+    ws_net_params_t p;
+    ws_endpoint_t ep = ep_of("192.0.2.1:2408");
+    char err[WS_ERR_MAX] = "";
+
+    if (ws_net_init(&net, err, sizeof err) != 0) {
+        (void)fprintf(stderr, "    note: no netlink here (%s), manager phase test skipped\n", err);
+        return;
+    }
+    REQUIRE(net != NULL);
+    CHECK_INT(ws_net_phase(net), WS_NET_EMPTY);
+    CHECK(ws_net_current(net) == NULL);
+
+    /* set_endpoint needs READY */
+    err[0] = '\0';
+    CHECK(ws_net_set_endpoint(net, &ep, err, sizeof err) != 0);
+    CHECK(strstr(err, "not configured") != NULL);
+    CHECK_INT(ws_net_phase(net), WS_NET_EMPTY);
+
+    /* rejected before the lock: the phase is untouched */
+    memset(&p, 0, sizeof p);
+    p.local_count = WS_NET_MAX_LOCAL_ADDRS + 1;
+    CHECK(ws_net_apply(net, &p, err, sizeof err) != 0);
+    CHECK_INT(ws_net_phase(net), WS_NET_EMPTY);
+
+    /* an invalid plan fails before anything is touched: from EMPTY it stays EMPTY */
+    memset(&p, 0, sizeof p);
+    p.local_count = 1; /* local_addrs[0] is the invalid zero address */
+    err[0] = '\0';
+    CHECK(ws_net_apply(net, &p, err, sizeof err) != 0);
+    CHECK(strstr(err, "invalid local address") != NULL);
+    CHECK_INT(ws_net_phase(net), WS_NET_EMPTY);
+    CHECK(ws_net_current(net) == NULL);
+
+    ws_net_close(net);
+}
+
+TEST(kernel_net_phase_lifecycle) {
+    ws_net_t *net = NULL;
+    ws_net_params_t p, bad;
+    ws_endpoint_t ep2 = ep_of("[2606:4700:d0::a29f:c007]:500");
+    char err[WS_ERR_MAX] = "";
+
+    if (!live_enabled()) {
+        return;
+    }
+    REQUIRE(ws_net_init(&net, err, sizeof err) == 0);
+    ws_net_teardown(net); /* whatever an earlier run left behind */
+    CHECK_INT(ws_net_phase(net), WS_NET_EMPTY);
+
+    live_params(&p);
+    if (ws_net_apply(net, &p, err, sizeof err) != 0) {
+        ws_test_failf(__FILE__, __LINE__, "ws_net_apply: %s", err);
+        ws_net_teardown(net);
+        ws_net_close(net);
+        return;
+    }
+    CHECK_INT(ws_net_phase(net), WS_NET_READY);
+    CHECK(ws_net_set_endpoint(net, &ep2, err, sizeof err) == 0);
+    CHECK_INT(ws_net_phase(net), WS_NET_READY);
+
+    /* a rebuild refused up front (invalid plan) changes nothing: READY, parameters current */
+    bad = p;
+    memset(&bad.local_addrs[0], 0, sizeof bad.local_addrs[0]);
+    CHECK(ws_net_apply(net, &bad, err, sizeof err) != 0);
+    CHECK_INT(ws_net_phase(net), WS_NET_READY);
+    CHECK(ws_net_current(net) != NULL);
+
+    /* a rebuild that fails after the tunnel was touched is failed-closed, with nothing current */
+    bad = p;
+    memset(&bad.endpoint, 0, sizeof bad.endpoint);
+    CHECK(ws_net_apply(net, &bad, err, sizeof err) != 0);
+    CHECK_INT(ws_net_phase(net), WS_NET_FAILED_CLOSED);
+    CHECK(ws_net_current(net) == NULL);
+    CHECK(ws_net_set_endpoint(net, &ep2, err, sizeof err) != 0);
+    CHECK_INT(ws_net_phase(net), WS_NET_FAILED_CLOSED);
+
+    /* recovery */
+    CHECK(ws_net_apply(net, &p, err, sizeof err) == 0);
+    CHECK_INT(ws_net_phase(net), WS_NET_READY);
+
+    ws_net_teardown(net);
+    CHECK_INT(ws_net_phase(net), WS_NET_EMPTY);
+    CHECK(ws_net_current(net) == NULL);
+    ws_net_close(net);
+}
+
+/*
+ * Audit #11: NLMSG_ERROR needs the whole struct nlmsgerr (code and the
+ * request's header); a zero code alone no longer settles a request. An
+ * empty NLMSG_DONE is still fine, a partial status field is not.
+ */
+TEST(txn_rejects_truncated_completion_messages) {
+    uint8_t buf[64];
+    ws_nl_msg_t m;
+    ws_nl_txn_t t;
+    struct nlmsghdr h;
+    int32_t zero = 0;
+
+    /* NLMSG_ERROR with a zero code but no echoed header. */
+    ws_nl_txn_init(&t, TEST_PORTID, NULL, NULL);
+    REQUIRE(ws_nl_txn_expect(&t, 21) == 0);
+    reply_init(&m, buf, sizeof buf);
+    (void)ws_nl_msg_begin(&m, NLMSG_ERROR, 0, 21);
+    (void)ws_nl_msg_put_raw(&m, &zero, sizeof zero);
+    (void)ws_nl_msg_end(&m);
+    REQUIRE(ws_nl_msg_ok(&m));
+    CHECK(ws_nl_txn_feed(&t, buf, m.len) == 0);
+    CHECK(ws_nl_txn_done(&t));
+    CHECK_INT(t.kerr, EBADMSG);
+
+    /* The complete ACK still settles cleanly. */
+    ws_nl_txn_init(&t, TEST_PORTID, NULL, NULL);
+    REQUIRE(ws_nl_txn_expect(&t, 22) == 0);
+    reply_init(&m, buf, sizeof buf);
+    put_error(&m, 22, 0, NULL, true);
+    CHECK(ws_nl_txn_feed(&t, buf, m.len) == 0);
+    CHECK(ws_nl_txn_done(&t));
+    CHECK_INT(t.kerr, 0);
+
+    /* NLMSG_DONE with a 2-byte payload: shorter than its int status. */
+    memset(buf, 0, sizeof buf);
+    memset(&h, 0, sizeof h);
+    h.nlmsg_len = (uint32_t)sizeof h + 2;
+    h.nlmsg_type = NLMSG_DONE;
+    h.nlmsg_flags = NLM_F_MULTI;
+    h.nlmsg_seq = 23;
+    h.nlmsg_pid = TEST_PORTID;
+    memcpy(buf, &h, sizeof h);
+    ws_nl_txn_init(&t, TEST_PORTID, NULL, NULL);
+    REQUIRE(ws_nl_txn_expect(&t, 23) == 0);
+    CHECK(ws_nl_txn_feed(&t, buf, sizeof h + 2) == 0);
+    CHECK(ws_nl_txn_done(&t));
+    CHECK_INT(t.kerr, EBADMSG);
 }

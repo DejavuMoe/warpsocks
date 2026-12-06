@@ -57,7 +57,7 @@ int ws_wg_build_set_device(ws_nl_msg_t *m, uint16_t family, uint32_t seq, const 
         return WS_ERR;
     }
     genl_begin(m, family, NLM_F_REQUEST | NLM_F_ACK, seq, WG_CMD_SET_DEVICE, WG_GENL_VERSION);
-    (void)ws_nl_put_strz(m, WGDEVICE_A_IFNAME, WS_WG_IFNAME);
+    (void)WS_NL_PUT_LIT(m, WGDEVICE_A_IFNAME, WS_WG_IFNAME);
     (void)ws_nl_put(m, WGDEVICE_A_PRIVATE_KEY, private_key, WG_KEY_LEN);
     (void)ws_nl_put_u32(m, WGDEVICE_A_FLAGS, WGDEVICE_F_REPLACE_PEERS);
     (void)ws_nl_nest_begin(m, WGDEVICE_A_PEERS | NLA_F_NESTED);
@@ -80,7 +80,7 @@ int ws_wg_build_reset_peers(ws_nl_msg_t *m, uint16_t family, uint32_t seq) {
         return WS_ERR;
     }
     genl_begin(m, family, NLM_F_REQUEST | NLM_F_ACK, seq, WG_CMD_SET_DEVICE, WG_GENL_VERSION);
-    (void)ws_nl_put_strz(m, WGDEVICE_A_IFNAME, WS_WG_IFNAME);
+    (void)WS_NL_PUT_LIT(m, WGDEVICE_A_IFNAME, WS_WG_IFNAME);
     (void)ws_nl_put_u32(m, WGDEVICE_A_FLAGS, WGDEVICE_F_REPLACE_PEERS);
     return ws_nl_msg_end(m);
 }
@@ -90,7 +90,7 @@ int ws_wg_build_get_device(ws_nl_msg_t *m, uint16_t family, uint32_t seq) {
         return WS_ERR;
     }
     genl_begin(m, family, NLM_F_REQUEST | NLM_F_DUMP, seq, WG_CMD_GET_DEVICE, WG_GENL_VERSION);
-    (void)ws_nl_put_strz(m, WGDEVICE_A_IFNAME, WS_WG_IFNAME);
+    (void)WS_NL_PUT_LIT(m, WGDEVICE_A_IFNAME, WS_WG_IFNAME);
     return ws_nl_msg_end(m);
 }
 
@@ -233,7 +233,7 @@ int ws_wg_resolve_family(ws_nl_sock_t *genl, uint16_t *family, char *err, size_t
     *family = 0;
     ws_nl_msg_init(&m, buf, sizeof buf);
     genl_begin(&m, GENL_ID_CTRL, NLM_F_REQUEST | NLM_F_ACK, ws_nl_seq(genl), CTRL_CMD_GETFAMILY, 1);
-    (void)ws_nl_put_strz(&m, CTRL_ATTR_FAMILY_NAME, WG_GENL_NAME);
+    (void)WS_NL_PUT_LIT(&m, CTRL_ATTR_FAMILY_NAME, WG_GENL_NAME);
     if (ws_nl_msg_end(&m) != 0) {
         return ws_err_set(err, err_cap, "wireguard: cannot build the family request");
     }

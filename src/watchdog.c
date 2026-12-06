@@ -44,13 +44,141 @@ const char *ws_repair_step_str(ws_repair_step_t s) {
     return "unknown";
 }
 
-/* Go: monitor.fail. */
-static ws_verdict_t monitor_fail(ws_monitor_t *m, const char *prefix, const char *text, char *reason, size_t cap) {
-    if (m->healthy) {
-        m->stage = 0;
+/* ------------------------------------------------------------ phase machine */
+
+const char *ws_monitor_phase_name(ws_monitor_phase_t phase) {
+    switch (phase) {
+    case WS_MON_WARMUP:
+        return "warmup";
+    case WS_MON_HEALTHY:
+        return "healthy";
+    case WS_MON_TOLERATING:
+        return "tolerating";
+    case WS_MON_REPAIRING:
+        return "repairing";
+    case WS_MON_EXHAUSTED:
+        return "exhausted";
     }
-    m->healthy = false;
-    m->tolerated = false;
+    return "unknown";
+}
+
+/* Whether the legacy flags are exactly what phase implies. */
+static bool flags_match(const ws_monitor_t *m) {
+    switch (m->phase) {
+    case WS_MON_WARMUP:
+        return !m->healthy && !m->tolerated && m->stage == 0;
+    case WS_MON_HEALTHY:
+        return m->healthy && !m->tolerated && m->stage == 0;
+    case WS_MON_TOLERATING:
+        return m->healthy && m->tolerated && m->stage == 0;
+    case WS_MON_REPAIRING:
+        return !m->healthy && !m->tolerated && m->stage >= 0;
+    case WS_MON_EXHAUSTED:
+        return !m->healthy && !m->tolerated && m->stage > 0;
+    }
+    return false; /* unknown phase */
+}
+
+/*
+ * The effective phase: the stored one while the flags agree with it,
+ * otherwise derived from the flags (they were written directly). A healthy
+ * flag wins over a stray stage, and "tolerated" means nothing while
+ * unhealthy - the two impossible combinations collapse to valid phases.
+ */
+static ws_monitor_phase_t effective_phase(const ws_monitor_t *m) {
+    if (flags_match(m)) {
+        return m->phase;
+    }
+    if (m->healthy) {
+        return m->tolerated ? WS_MON_TOLERATING : WS_MON_HEALTHY;
+    }
+    return m->stage > 0 ? WS_MON_REPAIRING : WS_MON_WARMUP;
+}
+
+/*
+ * The single transition function: writes the phase and every flag that
+ * mirrors it. stage is used only by REPAIRING/EXHAUSTED; the healthy
+ * phases always carry stage 0.
+ */
+static void monitor_enter(ws_monitor_t *m, ws_monitor_phase_t phase, int stage) {
+    if (stage < 0) {
+        stage = 0;
+    }
+    switch (phase) {
+    case WS_MON_WARMUP:
+        m->healthy = false;
+        m->tolerated = false;
+        m->stage = 0;
+        break;
+    case WS_MON_HEALTHY:
+        m->healthy = true;
+        m->tolerated = false;
+        m->stage = 0;
+        break;
+    case WS_MON_TOLERATING:
+        m->healthy = true;
+        m->tolerated = true;
+        m->stage = 0;
+        break;
+    case WS_MON_EXHAUSTED:
+        if (stage == 0) {
+            phase = WS_MON_REPAIRING; /* EXHAUSTED always has a step behind it */
+        }
+        /* fall through */
+    case WS_MON_REPAIRING:
+        m->healthy = false;
+        m->tolerated = false;
+        m->stage = stage;
+        break;
+    default:
+        /* Unknown target: fail towards repairing, never towards healthy. */
+        phase = WS_MON_REPAIRING;
+        m->healthy = false;
+        m->tolerated = false;
+        m->stage = stage;
+        break;
+    }
+    m->phase = phase;
+}
+
+/* Re-derives the phase when the flags were written directly, normalizing them. */
+static void monitor_sync(ws_monitor_t *m) {
+    if (!flags_match(m)) {
+        ws_monitor_phase_t phase = effective_phase(m);
+
+        monitor_enter(m, phase, phase == WS_MON_REPAIRING ? m->stage : 0);
+    }
+}
+
+ws_monitor_phase_t ws_monitor_phase(const ws_monitor_t *m) {
+    return m != NULL ? effective_phase(m) : WS_MON_WARMUP;
+}
+
+int64_t ws_monitor_applied_wall(int64_t now_wall_ns, int64_t applied_mono_ns, int64_t now_mono_ns) {
+    int64_t elapsed = sub_sat(now_mono_ns, applied_mono_ns);
+
+    if (elapsed < 0) {
+        elapsed = 0; /* the monotonic clock does not go back: defensive */
+    }
+    return sub_sat(now_wall_ns, elapsed);
+}
+
+/* Go: monitor.fail. Turning unhealthy from a healthy phase restarts the repair cycle. */
+static ws_verdict_t monitor_fail(ws_monitor_t *m, const char *prefix, const char *text, char *reason, size_t cap) {
+    switch (m->phase) {
+    case WS_MON_HEALTHY:
+    case WS_MON_TOLERATING:
+        monitor_enter(m, WS_MON_REPAIRING, 0);
+        break;
+    case WS_MON_EXHAUSTED:
+        monitor_enter(m, WS_MON_EXHAUSTED, m->stage);
+        break;
+    case WS_MON_WARMUP:
+    case WS_MON_REPAIRING:
+    default:
+        monitor_enter(m, WS_MON_REPAIRING, m->stage);
+        break;
+    }
     set_reason(reason, cap, prefix, text);
     return WS_VERDICT_UNHEALTHY;
 }
@@ -58,9 +186,15 @@ static ws_verdict_t monitor_fail(ws_monitor_t *m, const char *prefix, const char
 ws_verdict_t ws_monitor_check(ws_monitor_t *m, int64_t now_ns, int64_t applied_at_ns, int64_t last_handshake_ns,
                               ws_probe_fn probe, void *probe_ctx, char *reason, size_t reason_cap) {
     char perr[WS_ERR_MAX];
+    bool healthy;
 
     if (reason != NULL && reason_cap > 0) {
         reason[0] = '\0';
+    }
+    monitor_sync(m);
+    if (now_ns < applied_at_ns) {
+        /* Raw wall times that went back past the reconfiguration: no verdict, see ws_monitor_applied_wall(). */
+        return WS_VERDICT_WAIT;
     }
     if (sub_sat(now_ns, applied_at_ns) < (int64_t)WS_HANDSHAKE_GRACE_SEC * NS_PER_SEC) {
         return WS_VERDICT_WAIT;
@@ -68,11 +202,19 @@ ws_verdict_t ws_monitor_check(ws_monitor_t *m, int64_t now_ns, int64_t applied_a
     if (last_handshake_ns == 0 || sub_sat(now_ns, last_handshake_ns) >= (int64_t)WS_HANDSHAKE_MAX_AGE_SEC * NS_PER_SEC) {
         return monitor_fail(m, "", "no recent handshake", reason, reason_cap);
     }
-    if (!m->healthy && last_handshake_ns < applied_at_ns) {
+    if (last_handshake_ns > now_ns) {
+        /* Dated after now (the clock went back since): not evidence that the tunnel is alive. */
+        return monitor_fail(m, "", "handshake timestamp is in the future", reason, reason_cap);
+    }
+    healthy = m->phase == WS_MON_HEALTHY || m->phase == WS_MON_TOLERATING;
+    if (!healthy && last_handshake_ns < applied_at_ns) {
         /* A handshake from before the last reconfiguration says nothing about the new endpoint. */
         return monitor_fail(m, "", "no handshake since reconfiguration", reason, reason_cap);
     }
-    if (m->healthy && sub_sat(now_ns, m->last_probe_ns) < (int64_t)WS_PROBE_INTERVAL_SEC * NS_PER_SEC) {
+    if (m->last_probe_ns > now_ns) {
+        m->last_probe_ns = 0; /* the clock went back: a probe "from the future" proves nothing */
+    }
+    if (healthy && sub_sat(now_ns, m->last_probe_ns) < (int64_t)WS_PROBE_INTERVAL_SEC * NS_PER_SEC) {
         return WS_VERDICT_HEALTHY;
     }
     perr[0] = '\0';
@@ -81,19 +223,20 @@ ws_verdict_t ws_monitor_check(ws_monitor_t *m, int64_t now_ns, int64_t applied_a
             (void)ws_str_copy(perr, sizeof perr, "no probe");
         }
         m->last_probe_ns = 0; /* probe again on the next tick */
-        if (m->healthy && !m->tolerated) {
-            m->tolerated = true;
+        if (m->phase == WS_MON_HEALTHY) {
+            monitor_enter(m, WS_MON_TOLERATING, 0);
             set_reason(reason, reason_cap, "", perr);
             return WS_VERDICT_TOLERATE;
         }
         return monitor_fail(m, "probe failed: ", perr, reason, reason_cap);
     }
     m->last_probe_ns = now_ns;
-    m->healthy = true;
-    m->tolerated = false;
-    m->stage = 0;
+    monitor_enter(m, WS_MON_HEALTHY, 0);
     return WS_VERDICT_HEALTHY;
 }
+
+/* The stage that rebuilds: after the rotations, and also with no candidate at all (nothing to rotate to). */
+static size_t rebuild_stage(size_t n) { return n == 0 ? 1 : n; }
 
 ws_repair_step_t ws_plan_step(int stage, size_t n) {
     if (stage <= 0) {
@@ -102,18 +245,32 @@ ws_repair_step_t ws_plan_step(int stage, size_t n) {
     if ((size_t)stage < n) {
         return WS_STEP_ROTATE_ENDPOINT;
     }
-    if ((size_t)stage == n) {
+    if ((size_t)stage == rebuild_stage(n)) {
         return WS_STEP_REBUILD;
     }
     return WS_STEP_EXIT;
 }
 
 ws_repair_step_t ws_monitor_next_step(ws_monitor_t *m, size_t endpoints) {
-    ws_repair_step_t s = ws_plan_step(m->stage, endpoints);
+    ws_repair_step_t s;
+    int stage;
 
-    if (m->stage < INT_MAX) {
-        m->stage++;
+    monitor_sync(m);
+    if (m->phase == WS_MON_HEALTHY || m->phase == WS_MON_TOLERATING) {
+        monitor_enter(m, WS_MON_REPAIRING, 0);
     }
+    stage = m->stage;
+    if (m->endpoints != 0 && endpoints < m->endpoints && stage > 0 && (size_t)stage > rebuild_stage(endpoints) &&
+        rebuild_stage(endpoints) <= (size_t)INT_MAX) {
+        /* The candidates shrank (to zero too) under a running repair: still try the rebuild before giving up. */
+        stage = (int)rebuild_stage(endpoints);
+    }
+    m->endpoints = endpoints;
+    s = ws_plan_step(stage, endpoints);
+    if (stage < INT_MAX) {
+        stage++;
+    }
+    monitor_enter(m, s == WS_STEP_EXIT ? WS_MON_EXHAUSTED : WS_MON_REPAIRING, stage);
     return s;
 }
 

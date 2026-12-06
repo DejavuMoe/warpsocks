@@ -1,13 +1,22 @@
 /*
- * test_app.c - tests for src/app_util.c (Go: internal/app/cli_test.go).
+ * test_app.c - tests for src/app_util.c (Go: internal/app/cli_test.go),
+ * the shared timeout token and worker wait (ws_app_util.h) and the
+ * watchdog phase machine (ws_watchdog.h), and the prose-to-code invariants
+ * (refresh interval, secret-owner zeroization).
  */
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "ws_app.h"
+#include "ws_app_util.h"
+#include "ws_config.h"
+#include "ws_netsetup.h"
 #include "ws_util.h"
+#include "ws_watchdog.h"
 
 /* ---- test harness interface (tests/test_main.c); copy this block into a new test file ---- */
 typedef void (*ws_test_fn)(void);
@@ -201,4 +210,561 @@ TEST(usage_text) {
           0);
     CHECK(strstr(WS_USAGE_TEXT, "  license <key>  bind a WARP+ license (consumer)\n") != NULL);
     CHECK(ws_str_has_suffix(WS_USAGE_TEXT, "See https://github.com/DejavuMoe/warpsocks\n"));
+}
+
+/* ------------------------------------------------- SM-01/07: watchdog phase */
+
+#define SEC INT64_C(1000000000)
+#define T0 (INT64_C(1795953600) * SEC)
+#define GRACE ((int64_t)WS_HANDSHAKE_GRACE_SEC * SEC)
+#define PROBE_INTERVAL ((int64_t)WS_PROBE_INTERVAL_SEC * SEC)
+
+typedef struct probe_state {
+    int calls;
+    int fail;
+} probe_state_t;
+
+static int fake_probe(void *ctx, char *err, size_t err_cap) {
+    probe_state_t *p = ctx;
+
+    p->calls++;
+    return p->fail ? ws_err_set(err, err_cap, "timeout") : 0;
+}
+
+static ws_verdict_t tick(ws_monitor_t *m, int64_t now, int64_t applied, int64_t hs, probe_state_t *p) {
+    char reason[128];
+
+    return ws_monitor_check(m, now, applied, hs, fake_probe, p, reason, sizeof reason);
+}
+
+/* The flags always mirror the phase: the two impossible combinations never show up. */
+static void check_consistent(const ws_monitor_t *m, int line) {
+    ws_monitor_phase_t ph = ws_monitor_phase(m);
+
+    if (m->tolerated && !m->healthy) {
+        ws_test_failf(__FILE__, line, "tolerated && !healthy in phase %s", ws_monitor_phase_name(ph));
+    }
+    if (m->healthy && m->stage != 0) {
+        ws_test_failf(__FILE__, line, "healthy with stage %d in phase %s", m->stage, ws_monitor_phase_name(ph));
+    }
+    if (ph != m->phase) {
+        ws_test_failf(__FILE__, line, "stored phase %s, effective %s", ws_monitor_phase_name(m->phase),
+                      ws_monitor_phase_name(ph));
+    }
+}
+
+TEST(monitor_phase_names) {
+    CHECK_STR(ws_monitor_phase_name(WS_MON_WARMUP), "warmup");
+    CHECK_STR(ws_monitor_phase_name(WS_MON_HEALTHY), "healthy");
+    CHECK_STR(ws_monitor_phase_name(WS_MON_TOLERATING), "tolerating");
+    CHECK_STR(ws_monitor_phase_name(WS_MON_REPAIRING), "repairing");
+    CHECK_STR(ws_monitor_phase_name(WS_MON_EXHAUSTED), "exhausted");
+    CHECK_STR(ws_monitor_phase_name((ws_monitor_phase_t)77), "unknown");
+    CHECK_INT(ws_monitor_phase(NULL), WS_MON_WARMUP);
+}
+
+TEST(monitor_phase_lifecycle) {
+    ws_monitor_t m = {0};
+    probe_state_t ok = {0, 0}, bad = {0, 1};
+    int64_t now = T0 + GRACE;
+    int i;
+
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_WARMUP);
+    CHECK_INT(tick(&m, T0 + GRACE - SEC, T0, 0, &ok), WS_VERDICT_WAIT);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_WARMUP); /* WAIT changes nothing */
+
+    CHECK_INT(tick(&m, now, T0, now, &ok), WS_VERDICT_HEALTHY);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_HEALTHY);
+    check_consistent(&m, __LINE__);
+
+    now += PROBE_INTERVAL;
+    CHECK_INT(tick(&m, now, T0, now, &bad), WS_VERDICT_TOLERATE);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_TOLERATING);
+    CHECK(m.healthy && m.tolerated && m.stage == 0);
+    check_consistent(&m, __LINE__);
+
+    now += SEC;
+    CHECK_INT(tick(&m, now, T0, now, &bad), WS_VERDICT_UNHEALTHY);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_REPAIRING);
+    CHECK(!m.healthy && !m.tolerated && m.stage == 0);
+    check_consistent(&m, __LINE__);
+
+    /* 3 endpoints: check registration, rotate, rotate, rebuild, then exit */
+    CHECK_INT(ws_monitor_next_step(&m, 3), WS_STEP_CHECK_REGISTRATION);
+    CHECK_INT(ws_monitor_next_step(&m, 3), WS_STEP_ROTATE_ENDPOINT);
+    CHECK_INT(ws_monitor_next_step(&m, 3), WS_STEP_ROTATE_ENDPOINT);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_REPAIRING);
+    CHECK_INT(ws_monitor_next_step(&m, 3), WS_STEP_REBUILD);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_REPAIRING);
+    CHECK_INT(ws_monitor_next_step(&m, 3), WS_STEP_EXIT);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_EXHAUSTED);
+    check_consistent(&m, __LINE__);
+    /* still failing: stays exhausted */
+    CHECK_INT(tick(&m, now, T0, now, &bad), WS_VERDICT_UNHEALTHY);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_EXHAUSTED);
+
+    /* recovery from anywhere is HEALTHY with the stage reset */
+    CHECK_INT(tick(&m, now, T0, now, &ok), WS_VERDICT_HEALTHY);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_HEALTHY);
+    CHECK_INT(m.stage, 0);
+    check_consistent(&m, __LINE__);
+
+    /* next_step on a healthy monitor first turns it unhealthy: no healthy-with-stage state */
+    CHECK_INT(ws_monitor_next_step(&m, 3), WS_STEP_CHECK_REGISTRATION);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_REPAIRING);
+    CHECK(!m.healthy);
+    check_consistent(&m, __LINE__);
+
+    for (i = 0; i < 4; i++) {
+        (void)ws_monitor_next_step(&m, 3);
+        check_consistent(&m, __LINE__);
+    }
+}
+
+TEST(monitor_legacy_flag_writes_are_normalized) {
+    ws_monitor_t m = {0};
+    probe_state_t bad = {0, 1};
+
+    /* tolerated without healthy: meaningless, read as warmup */
+    m.tolerated = true;
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_WARMUP);
+    CHECK_INT(tick(&m, T0 + GRACE, T0, T0 + GRACE, &bad), WS_VERDICT_UNHEALTHY);
+    CHECK(!m.tolerated);
+    check_consistent(&m, __LINE__);
+
+    /* healthy with a stray stage: healthy wins, the stage is dropped */
+    memset(&m, 0, sizeof m);
+    m.healthy = true;
+    m.stage = 4;
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_HEALTHY);
+    CHECK_INT(ws_monitor_next_step(&m, 8), WS_STEP_CHECK_REGISTRATION); /* restarted, not stage 4 */
+    check_consistent(&m, __LINE__);
+
+    /* healthy + tolerated written directly reads as tolerating */
+    memset(&m, 0, sizeof m);
+    m.healthy = true;
+    m.tolerated = true;
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_TOLERATING);
+
+    /* an unhealthy stage written directly reads as repairing */
+    memset(&m, 0, sizeof m);
+    m.stage = 2;
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_REPAIRING);
+}
+
+TEST(monitor_random_walk_keeps_invariants) {
+    uint64_t x = 0x243f6a8885a308d3u;
+    ws_monitor_t m = {0};
+    int64_t now = T0 + GRACE;
+    int i;
+
+    for (i = 0; i < 20000; i++) {
+        probe_state_t p = {0, 0};
+
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        p.fail = (int)(x & 1);
+        now += (int64_t)((x >> 1) & 0x3f) * SEC;
+        if ((x >> 8) % 5 == 0) {
+            (void)ws_monitor_next_step(&m, (size_t)((x >> 12) % 6));
+        } else {
+            (void)tick(&m, now, T0, (x >> 16) & 1 ? now : 0, &p);
+        }
+        if ((m.tolerated && !m.healthy) || (m.healthy && m.stage != 0) || ws_monitor_phase(&m) != m.phase ||
+            (m.phase == WS_MON_EXHAUSTED && m.stage <= 0)) {
+            ws_test_failf(__FILE__, __LINE__, "step %d: phase=%s healthy=%d tolerated=%d stage=%d", i,
+                          ws_monitor_phase_name(m.phase), m.healthy, m.tolerated, m.stage);
+            return;
+        }
+    }
+}
+
+/* SM-01: a wall clock that went back must not stall the watchdog for the length of the jump. */
+TEST(monitor_backward_clock_guard) {
+    ws_monitor_t m = {0};
+    probe_state_t ok = {0, 0}, must_not = {0, 0};
+    int64_t applied = T0 + 3600 * SEC, now = T0; /* the clock went back one hour */
+
+    CHECK_INT(tick(&m, now, applied, now, &must_not), WS_VERDICT_WAIT);
+    CHECK_INT(must_not.calls, 0);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_WARMUP);
+
+    /* the caller derives the apply moment from the monotonic clock: the grace period lasts once */
+    CHECK_INT(ws_monitor_applied_wall(now, 1000 * SEC, 1000 * SEC), now);              /* just applied */
+    CHECK_INT(ws_monitor_applied_wall(now + 5 * SEC, 1000 * SEC, 1005 * SEC), now);    /* 5 s later */
+    CHECK_INT(ws_monitor_applied_wall(now, 1000 * SEC, 900 * SEC), now);               /* never negative */
+    applied = ws_monitor_applied_wall(now, 1000 * SEC, 1000 * SEC);
+    CHECK_INT(tick(&m, now + GRACE - SEC, applied, now, &must_not), WS_VERDICT_WAIT);
+    CHECK_INT(tick(&m, now + GRACE, applied, now + GRACE, &ok), WS_VERDICT_HEALTHY);
+    CHECK_INT(ok.calls, 1);
+
+    /* a successful probe "in the future" (the clock went back while healthy) is not trusted */
+    now += GRACE;
+    m.last_probe_ns = now + 3600 * SEC;
+    CHECK_INT(tick(&m, now + SEC, applied, now, &ok), WS_VERDICT_HEALTHY);
+    CHECK_INT(ok.calls, 2); /* probed at once instead of skipping it for an hour */
+    CHECK_INT(m.last_probe_ns, now + SEC);
+}
+
+/*
+ * M6: the wall clock stepped back while the tunnel was being configured. The
+ * handshake of the new tunnel is dated on the corrected clock, so it is
+ * "older" than the raw apply timestamp - but it is newer than the apply.
+ */
+TEST(monitor_valid_handshake_survives_clock_rollback_during_apply) {
+    ws_monitor_t m = {0};
+    probe_state_t ok = {0, 0}, must_not = {0, 0};
+    const int64_t mono_applied = 5000 * SEC;
+    const int64_t raw_applied_wall = T0 + 3600 * SEC; /* recorded before the clock went back one hour */
+    int64_t mono_now = mono_applied + GRACE + 5 * SEC;
+    int64_t wall = T0 + 100 * SEC; /* corrected clock */
+    int64_t applied_eff = ws_monitor_applied_wall(wall, mono_applied, mono_now);
+
+    CHECK(wall < raw_applied_wall);
+    CHECK_INT(applied_eff, wall - GRACE - 5 * SEC);
+    /* the new tunnel handshook 3 s after the apply, on the corrected clock */
+    CHECK_INT(tick(&m, wall, applied_eff, applied_eff + 3 * SEC, &ok), WS_VERDICT_HEALTHY);
+    CHECK_INT(ok.calls, 1);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_HEALTHY);
+
+    /* a handshake from before the apply still does not count (a repairing monitor, a new endpoint) */
+    memset(&m, 0, sizeof m);
+    CHECK_INT(tick(&m, wall, applied_eff, applied_eff - SEC, &must_not), WS_VERDICT_UNHEALTHY);
+    CHECK_INT(must_not.calls, 0);
+
+    /* the grace period is the monotonic one: not over yet means WAIT, whatever the wall clock says */
+    memset(&m, 0, sizeof m);
+    mono_now = mono_applied + GRACE - SEC;
+    applied_eff = ws_monitor_applied_wall(wall, mono_applied, mono_now);
+    CHECK_INT(tick(&m, wall, applied_eff, 0, &must_not), WS_VERDICT_WAIT);
+}
+
+/* M6: a handshake dated after "now" is no evidence of freshness. */
+TEST(monitor_future_handshake_is_not_fresh) {
+    ws_monitor_t m = {0};
+    probe_state_t must_not = {0, 0}; /* the probe must not run for the future-dated ones */
+    int64_t now = T0 + GRACE;
+    char reason[WS_ERR_MAX];
+
+    CHECK_INT(ws_monitor_check(&m, now, T0, now + SEC, fake_probe, &must_not, reason, sizeof reason),
+              WS_VERDICT_UNHEALTHY);
+    CHECK_STR(reason, "handshake timestamp is in the future");
+    CHECK_INT(must_not.calls, 0);
+
+    /* also for a monitor that was healthy: it turns unhealthy instead of trusting the timestamp */
+    memset(&m, 0, sizeof m);
+    m.healthy = true;
+    CHECK_INT(ws_monitor_check(&m, now, T0, now + 3600 * SEC, fake_probe, &must_not, reason, sizeof reason),
+              WS_VERDICT_UNHEALTHY);
+    CHECK(!m.healthy);
+    CHECK_INT(must_not.calls, 0);
+
+    /* a handshake exactly at "now" is not in the future */
+    memset(&m, 0, sizeof m);
+    CHECK_INT(tick(&m, now, T0, now, &must_not), WS_VERDICT_HEALTHY);
+    CHECK_INT(must_not.calls, 1);
+}
+
+/* M7: the zero-candidate sequence is check registration -> rebuild -> exit, from the start or after a shrink. */
+TEST(monitor_zero_candidates_still_rebuild) {
+    ws_monitor_t m = {0};
+
+    CHECK_INT(ws_plan_step(0, 0), WS_STEP_CHECK_REGISTRATION);
+    CHECK_INT(ws_plan_step(1, 0), WS_STEP_REBUILD);
+    CHECK_INT(ws_plan_step(2, 0), WS_STEP_EXIT);
+
+    /* initial zero */
+    CHECK_INT(ws_monitor_next_step(&m, 0), WS_STEP_CHECK_REGISTRATION);
+    CHECK_INT(ws_monitor_next_step(&m, 0), WS_STEP_REBUILD);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_REPAIRING);
+    CHECK_INT(ws_monitor_next_step(&m, 0), WS_STEP_EXIT);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_EXHAUSTED);
+
+    /* shrink to zero in the middle of a repair, at several stages */
+    for (int stage_calls = 1; stage_calls <= 5; stage_calls++) {
+        int i;
+
+        memset(&m, 0, sizeof m);
+        for (i = 0; i < stage_calls; i++) {
+            (void)ws_monitor_next_step(&m, 8);
+        }
+        /* stage_calls == 1: only the registration check ran, so the rebuild is next anyway */
+        CHECK_INT(ws_monitor_next_step(&m, 0), WS_STEP_REBUILD);
+        CHECK_INT(ws_monitor_phase(&m), WS_MON_REPAIRING);
+        CHECK_INT(ws_monitor_next_step(&m, 0), WS_STEP_EXIT);
+        CHECK_INT(ws_monitor_phase(&m), WS_MON_EXHAUSTED);
+    }
+
+    /* shrink to zero right after the first registration check was already handed out at zero */
+    memset(&m, 0, sizeof m);
+    CHECK_INT(ws_monitor_next_step(&m, 3), WS_STEP_CHECK_REGISTRATION);
+    CHECK_INT(ws_monitor_next_step(&m, 0), WS_STEP_REBUILD);
+    CHECK_INT(ws_monitor_next_step(&m, 0), WS_STEP_EXIT);
+}
+
+/* SM-08: fewer endpoint candidates mid-repair must not skip the rebuild. */
+TEST(monitor_endpoint_count_shrink_mid_repair) {
+    ws_monitor_t m = {0};
+    probe_state_t bad = {0, 1};
+
+    CHECK_INT(tick(&m, T0 + GRACE, T0, T0 + GRACE, &bad), WS_VERDICT_UNHEALTHY);
+    CHECK_INT(ws_monitor_next_step(&m, 8), WS_STEP_CHECK_REGISTRATION);
+    CHECK_INT(ws_monitor_next_step(&m, 8), WS_STEP_ROTATE_ENDPOINT);
+    CHECK_INT(ws_monitor_next_step(&m, 8), WS_STEP_ROTATE_ENDPOINT);
+    CHECK_INT(ws_monitor_next_step(&m, 8), WS_STEP_ROTATE_ENDPOINT);
+    CHECK_INT(m.stage, 4);
+    /* a refresh changed the registration: 2 candidates left. Stage 4 would be an exit. */
+    CHECK_INT(ws_plan_step(4, 2), WS_STEP_EXIT);
+    CHECK_INT(ws_monitor_next_step(&m, 2), WS_STEP_REBUILD);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_REPAIRING);
+    CHECK_INT(ws_monitor_next_step(&m, 2), WS_STEP_EXIT);
+    CHECK_INT(ws_monitor_phase(&m), WS_MON_EXHAUSTED);
+
+    /* without a shrink the plan is untouched */
+    memset(&m, 0, sizeof m);
+    m.stage = 3;
+    CHECK_INT(ws_monitor_next_step(&m, 2), WS_STEP_EXIT); /* first call: nothing to compare with */
+    memset(&m, 0, sizeof m);
+    CHECK_INT(ws_monitor_next_step(&m, 2), WS_STEP_CHECK_REGISTRATION);
+    CHECK_INT(ws_monitor_next_step(&m, 2), WS_STEP_ROTATE_ENDPOINT);
+    CHECK_INT(ws_monitor_next_step(&m, 2), WS_STEP_REBUILD);
+    CHECK_INT(ws_monitor_next_step(&m, 2), WS_STEP_EXIT);
+    /* growing never clamps */
+    CHECK_INT(ws_monitor_next_step(&m, 9), WS_STEP_ROTATE_ENDPOINT);
+}
+
+/* ------------------------------------------------ SM-07: shared timeout token */
+
+TEST(timeout_outcome_names) {
+    CHECK_STR(ws_timeout_outcome_name(WS_TIMEOUT_NONE), "none");
+    CHECK_STR(ws_timeout_outcome_name(WS_TIMEOUT_FIRED), "fired");
+    CHECK_STR(ws_timeout_outcome_name(WS_TIMEOUT_CANCELED), "canceled");
+    CHECK_STR(ws_timeout_outcome_name((ws_timeout_outcome_t)9), "unknown");
+}
+
+TEST(timeout_fires_after_deadline) {
+    ws_timeout_t t;
+    char err[WS_ERR_MAX] = "";
+
+    REQUIRE(ws_timeout_start(&t, NULL, 20, err, sizeof err) == WS_OK);
+    CHECK_INT(ws_stop_wait(&t.stop, 5000), WS_ERR_STOPPED); /* the derived token fired on its own */
+    CHECK_INT(ws_timeout_end(&t), WS_TIMEOUT_FIRED);
+    CHECK_INT(ws_timeout_end(&t), WS_TIMEOUT_NONE); /* idempotent */
+
+    (void)ws_str_copy(err, sizeof err, "dial: canceled");
+    CHECK_INT(ws_timeout_result(WS_ERR_STOPPED, WS_TIMEOUT_FIRED, err, sizeof err), WS_ERR_TIMEOUT);
+    CHECK_STR(err, "dial: canceled: context deadline exceeded");
+    err[0] = '\0';
+    CHECK_INT(ws_timeout_result(WS_ERR, WS_TIMEOUT_FIRED, err, sizeof err), WS_ERR_TIMEOUT);
+    CHECK_STR(err, "context deadline exceeded");
+    CHECK_INT(ws_timeout_result(WS_OK, WS_TIMEOUT_FIRED, err, sizeof err), WS_OK); /* success stays success */
+}
+
+TEST(timeout_ended_early_is_none) {
+    ws_timeout_t t;
+    char err[WS_ERR_MAX] = "keep";
+
+    REQUIRE(ws_timeout_start(&t, NULL, 60000, NULL, 0) == WS_OK);
+    CHECK(!ws_stop_is_set(&t.stop));
+    CHECK_INT(ws_timeout_end(&t), WS_TIMEOUT_NONE);
+    CHECK_INT(ws_timeout_result(WS_ERR, WS_TIMEOUT_NONE, err, sizeof err), WS_ERR);
+    CHECK_STR(err, "keep");
+}
+
+TEST(timeout_canceled_by_parent) {
+    ws_timeout_t t;
+    ws_stop_t parent = WS_STOP_UNSET;
+    char err[WS_ERR_MAX] = "keep";
+
+    REQUIRE(ws_stop_init(&parent) == 0);
+    if (ws_timeout_start(&t, &parent, 60000, NULL, 0) != WS_OK) {
+        ws_stop_close(&parent);
+        REQUIRE(false);
+    }
+    ws_stop_trigger(&parent);
+    CHECK_INT(ws_stop_wait(&t.stop, 5000), WS_ERR_STOPPED);
+    CHECK_INT(ws_timeout_end(&t), WS_TIMEOUT_CANCELED);
+    CHECK_INT(ws_timeout_result(WS_ERR_STOPPED, WS_TIMEOUT_CANCELED, err, sizeof err), WS_ERR_STOPPED);
+    CHECK_STR(err, "keep"); /* a cancellation is not a deadline */
+    ws_stop_close(&parent);
+}
+
+/*
+ * M10: the first terminal event claims the outcome once. Whichever of the
+ * owner's ws_timeout_end() and the timer's deadline comes first, the result
+ * and the derived token agree: NONE means the token was never triggered by
+ * the timer, FIRED means it was.
+ */
+TEST(timeout_first_terminal_event_claims_the_outcome) {
+    int fired = 0, none = 0, i;
+
+    for (i = 0; i < 300; i++) {
+        ws_timeout_t t;
+        ws_timeout_outcome_t outcome;
+        int triggered;
+
+        REQUIRE(ws_timeout_start(&t, NULL, 1, NULL, 0) == WS_OK);
+        (void)usleep(900 + (unsigned)(i % 7) * 100); /* the owner ends it around the deadline */
+        outcome = ws_timeout_end(&t);
+        triggered = atomic_load(&t.stop.flag);
+        if (outcome == WS_TIMEOUT_FIRED) {
+            fired++;
+            CHECK_INT(triggered, 1);
+        } else {
+            none++;
+            CHECK_INT(outcome, WS_TIMEOUT_NONE);
+            CHECK_INT(triggered, 0); /* an early owner stop is never relabelled as a timeout */
+        }
+        CHECK_INT(ws_timeout_end(&t), WS_TIMEOUT_NONE); /* idempotent: the claim is not reopened */
+    }
+    CHECK_INT(fired + none, 300);
+}
+
+TEST(timeout_parent_cancel_then_deadline_stays_canceled) {
+    ws_timeout_t t;
+    ws_stop_t parent = WS_STOP_UNSET;
+
+    REQUIRE(ws_stop_init(&parent) == 0);
+    if (ws_timeout_start(&t, &parent, 30, NULL, 0) != WS_OK) {
+        ws_stop_close(&parent);
+        REQUIRE(false);
+    }
+    ws_stop_trigger(&parent);
+    CHECK_INT(ws_stop_wait(&t.stop, 5000), WS_ERR_STOPPED);
+    (void)usleep(80000); /* the deadline passes after the parent already claimed it */
+    CHECK_INT(ws_timeout_end(&t), WS_TIMEOUT_CANCELED);
+    ws_stop_close(&parent);
+}
+
+/* ------------------------------------------------ SM-03: tri-state worker wait */
+
+TEST(wait_result_names) {
+    CHECK_STR(ws_wait_result_name(WS_WAIT_EXTERNAL_STOP), "external-stop");
+    CHECK_STR(ws_wait_result_name(WS_WAIT_WORKER_DONE), "worker-done");
+    CHECK_STR(ws_wait_result_name(WS_WAIT_ERROR), "error");
+    CHECK_STR(ws_wait_result_name((ws_wait_result_t)9), "unknown");
+}
+
+TEST(wait_stop_or_done_outcomes) {
+    ws_stop_t stop = WS_STOP_UNSET, done = WS_STOP_UNSET;
+
+    REQUIRE(ws_stop_init(&stop) == 0);
+    if (ws_stop_init(&done) != 0) {
+        ws_stop_close(&stop);
+        REQUIRE(false);
+    }
+    ws_stop_trigger(&done);
+    CHECK_INT(ws_wait_stop_or_done(&stop, &done), WS_WAIT_WORKER_DONE);
+    CHECK_INT(ws_wait_stop_or_done(NULL, &done), WS_WAIT_WORKER_DONE);
+    ws_stop_trigger(&stop);
+    CHECK_INT(ws_wait_stop_or_done(&stop, &done), WS_WAIT_EXTERNAL_STOP); /* stop wins */
+    ws_stop_close(&done);
+    ws_stop_close(&stop);
+}
+
+TEST(wait_stop_or_done_reports_errors_instead_of_a_clean_stop) {
+    ws_stop_t unset = WS_STOP_UNSET, done = WS_STOP_UNSET, stop = WS_STOP_UNSET;
+    int fd;
+
+    /* nothing to wait on: would block forever */
+    errno = 0;
+    CHECK_INT(ws_wait_stop_or_done(NULL, &unset), WS_WAIT_ERROR);
+    CHECK_INT(errno, EBADF);
+    CHECK_INT(ws_wait_stop_or_done(NULL, NULL), WS_WAIT_ERROR);
+
+    /* ... unless stop has fired already */
+    REQUIRE(ws_stop_init(&stop) == 0);
+    ws_stop_trigger(&stop);
+    CHECK_INT(ws_wait_stop_or_done(&stop, &unset), WS_WAIT_EXTERNAL_STOP);
+    ws_stop_close(&stop);
+
+    /* a descriptor that went bad (POLLNVAL): an error, not a spin and not exit 0 */
+    REQUIRE(ws_stop_init(&done) == 0);
+    fd = done.rfd;
+    (void)close(fd); /* done.rfd still names the closed descriptor */
+    errno = 0;
+    CHECK_INT(ws_wait_stop_or_done(NULL, &done), WS_WAIT_ERROR);
+    CHECK_INT(errno, EBADF);
+    done.rfd = -1;
+    ws_stop_close(&done);
+
+    /* a hung-up token whose writer is gone without firing (POLLHUP) */
+    REQUIRE(ws_stop_init(&done) == 0);
+    (void)close(done.wfd);
+    done.wfd = -1;
+    errno = 0;
+    CHECK_INT(ws_wait_stop_or_done(NULL, &done), WS_WAIT_ERROR);
+    CHECK_INT(errno, EIO);
+    ws_stop_close(&done);
+}
+
+/* ---- prose-to-code invariants (README / SECURITY.md claims as compiled checks) ---- */
+
+static bool all_zero(const void *p, size_t len) {
+    const unsigned char *b = p;
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        if (b[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* README: the registration and tunnel are refreshed every 6 hours. */
+TEST(refresh_interval_invariant) {
+    CHECK_INT(WS_REFRESH_INTERVAL_SEC, 6 * 3600);
+    CHECK_INT(WS_REFRESH_INTERVAL_SEC, 21600);
+}
+
+/*
+ * ws_util.h: every struct that owns secrets has a ws_<type>_free() that wipes
+ * it. Fill the whole object (padding included) with a non-zero pattern, free
+ * it, and require every byte to be zero.
+ */
+TEST(secret_owner_zeroization_invariant) {
+    ws_config_t *cfg = malloc(sizeof *cfg);
+    ws_net_params_t *np = malloc(sizeof *np);
+    ws_buf_t buf;
+    size_t i;
+
+    REQUIRE(cfg != NULL && np != NULL);
+
+    memset(cfg, 0xA5, sizeof *cfg);
+    CHECK(!all_zero(cfg, sizeof *cfg));
+    ws_config_free(cfg);
+    CHECK(all_zero(cfg, sizeof *cfg));
+
+    memset(np, 0xA5, sizeof *np);
+    CHECK(!all_zero(np, sizeof *np));
+    ws_net_params_free(np);
+    CHECK(all_zero(np, sizeof *np));
+
+    /* a secret buffer: its storage is wiped when reset and when released */
+    ws_buf_init_secret(&buf, 256);
+    REQUIRE(ws_buf_reserve(&buf, 127) == 0);
+    REQUIRE(buf.data != NULL && buf.cap >= 128);
+    memset(buf.data, 0xA5, buf.cap);
+    buf.len = buf.cap - 1;
+    ws_buf_reset(&buf);
+    CHECK(all_zero(buf.data, buf.cap)); /* storage kept, content gone */
+    CHECK_INT(buf.len, 0);
+    for (i = 0; i < 2; i++) { /* ws_buf_free (secret) and ws_buf_free_zero */
+        memset(buf.data, 0xA5, buf.cap);
+        buf.len = buf.cap - 1;
+        if (i == 0) {
+            ws_buf_free(&buf);
+        } else {
+            ws_buf_free_zero(&buf);
+        }
+        CHECK(buf.data == NULL && buf.len == 0 && buf.cap == 0);
+        if (i == 0) {
+            REQUIRE(ws_buf_reserve(&buf, 127) == 0);
+        }
+    }
+
+    free(cfg);
+    free(np);
 }

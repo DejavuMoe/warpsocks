@@ -43,24 +43,28 @@ static span_t env_or(const char *key, const char *def) {
     return s;
 }
 
-static char ascii_lower(char c) {
-    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
-}
-
-/* Case-insensitive comparison with a lower-case literal (Go lowercases these values first). */
-static bool span_ieq(span_t s, const char *lit) {
-    size_t i, n = strlen(lit);
+/*
+ * Case-insensitive comparison with a lower-case literal of n bytes (Go
+ * lowercases these values first). Use SPAN_IEQ, which passes the literal's
+ * length from sizeof.
+ */
+static bool span_ieq_n(span_t s, const char *lit, size_t n) {
+    size_t i;
 
     if (s.p == NULL || s.len != n) {
         return false;
     }
     for (i = 0; i < n; i++) {
-        if (ascii_lower(s.p[i]) != lit[i]) {
+        char c = s.p[i];
+
+        if ((c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c) != lit[i]) {
             return false;
         }
     }
     return true;
 }
+
+#define SPAN_IEQ(s, lit) span_ieq_n((s), (lit), sizeof(lit) - 1)
 
 static void err_sep(ws_buf_t *errs) {
     if (errs->len > 0) {
@@ -114,26 +118,55 @@ static void copy_field(ws_buf_t *errs, const char *name, char *dst, size_t cap, 
 }
 
 /*
- * Go's secret(): KEY, or the trimmed content of the file named by KEY_FILE
- * (Docker secrets). The result goes into a wiped-on-free buffer.
+ * A secret from Go's secret(): either the value of KEY, which stays in the
+ * environment (no copy, no allocation), or the trimmed content of the file
+ * named by KEY_FILE (Docker secrets), held in a wiped-on-free buffer.
  */
-static void read_secret(ws_buf_t *errs, const char *key, ws_buf_t *out) {
+typedef struct secret {
+    span_t env;
+    ws_buf_t file;
+} secret_t;
+
+static const char *secret_ptr(const secret_t *s) {
+    return s->env.p != NULL ? s->env.p : ws_buf_cstr(&s->file);
+}
+
+static size_t secret_len(const secret_t *s) {
+    return s->env.p != NULL ? s->env.len : s->file.len;
+}
+
+static void secret_free(secret_t *s) {
+    s->env.p = NULL;
+    s->env.len = 0;
+    ws_buf_free(&s->file); /* a secret buffer: wiped first */
+}
+
+static void read_secret(ws_buf_t *errs, const char *key, secret_t *out) {
     char file_key[64];
     char path[WS_PATH_MAX];
     char ferr[WS_ERR_MAX];
     const char *trimmed;
-    size_t tlen = 0;
+    size_t tlen = 0, klen = strlen(key);
     span_t v = env_span(key);
 
-    ws_buf_init_secret(out, WS_SECRET_FILE_MAX);
+    out->env.p = NULL;
+    out->env.len = 0;
+    ws_buf_init_secret(&out->file, WS_SECRET_FILE_MAX); /* allocates nothing yet */
     if (v.p != NULL) {
-        if (ws_buf_append(out, v.p, v.len) != 0) {
+        if (v.len > WS_SECRET_FILE_MAX) {
             add_err(errs, "%s is too long", key);
-            ws_buf_reset(out);
+            return;
         }
+        out->env = v;
         return;
     }
-    (void)snprintf(file_key, sizeof file_key, "%s_FILE", key);
+    /* "<KEY>_FILE" without snprintf; every key is a short literal. */
+    if (klen > sizeof file_key - sizeof "_FILE") {
+        add_err(errs, "%s is too long", key);
+        return;
+    }
+    memcpy(file_key, key, klen);
+    memcpy(file_key + klen, "_FILE", sizeof "_FILE");
     v = env_span(file_key);
     if (v.p == NULL) {
         return;
@@ -142,32 +175,36 @@ static void read_secret(ws_buf_t *errs, const char *key, ws_buf_t *out) {
         add_err(errs, "%s: path is too long", file_key);
         return;
     }
-    ferr[0] = '\0';
-    if (ws_read_file(path, WS_SECRET_FILE_MAX, out, ferr, sizeof ferr) != 0) {
-        add_err(errs, "%s: %s", file_key, ferr);
-        ws_buf_reset(out);
+    if (strstr(path, "..") != NULL) {
+        add_err(errs, "%s: path must not contain '..'", file_key);
         return;
     }
-    if (out->data == NULL || out->len == 0) {
+    ferr[0] = '\0';
+    if (ws_read_file(path, WS_SECRET_FILE_MAX, &out->file, ferr, sizeof ferr) != 0) {
+        add_err(errs, "%s: %s", file_key, ferr);
+        ws_buf_reset(&out->file);
+        return;
+    }
+    if (out->file.data == NULL || out->file.len == 0) {
         return; /* empty file: not set */
     }
-    if (memchr(out->data, '\0', out->len) != NULL) {
+    if (memchr(out->file.data, '\0', out->file.len) != NULL) {
         add_err(errs, "%s: file contains a NUL byte", file_key);
-        ws_buf_reset(out);
+        ws_buf_reset(&out->file);
         return;
     }
-    trimmed = ws_trim_span(out->data, out->len, &tlen);
-    if (trimmed != out->data) {
-        memmove(out->data, trimmed, tlen);
+    trimmed = ws_trim_span(out->file.data, out->file.len, &tlen);
+    if (trimmed != out->file.data) {
+        memmove(out->file.data, trimmed, tlen);
     }
-    ws_zeroize(out->data + tlen, out->len - tlen);
-    out->len = tlen;
-    out->data[tlen] = '\0';
+    ws_zeroize(out->file.data + tlen, out->file.len - tlen);
+    out->file.len = tlen;
+    out->file.data[tlen] = '\0';
 }
 
 /* Stores a secret in a fixed field. The value itself is never part of the message. */
-static void copy_secret(ws_buf_t *errs, const char *name, char *dst, size_t cap, const ws_buf_t *v) {
-    if (ws_str_copyn(dst, cap, ws_buf_cstr(v), v->len) != 0) {
+static void copy_secret(ws_buf_t *errs, const char *name, char *dst, size_t cap, const secret_t *v) {
+    if (ws_str_copyn(dst, cap, secret_ptr(v), secret_len(v)) != 0) {
         add_err(errs, "%s is too long (at most %zu bytes)", name, cap - 1);
     }
 }
@@ -252,7 +289,8 @@ void ws_config_free(ws_config_t *cfg) {
 }
 
 int ws_config_load(ws_config_t *cfg, char *err, size_t err_cap) {
-    ws_buf_t errs, zt_id, zt_secret, zt_jwt, user, pass;
+    ws_buf_t errs;
+    secret_t zt_id, zt_secret, zt_jwt, user, pass;
     span_t mode, team, v;
     bool failed;
 
@@ -277,14 +315,14 @@ int ws_config_load(ws_config_t *cfg, char *err, size_t err_cap) {
     copy_secret(&errs, "ZT_CLIENT_SECRET", cfg->zt_client_secret, sizeof cfg->zt_client_secret, &zt_secret);
     copy_secret(&errs, "ZT_JWT", cfg->zt_jwt, sizeof cfg->zt_jwt, &zt_jwt);
 
-    if (span_ieq(mode, "consumer")) {
+    if (SPAN_IEQ(mode, "consumer")) {
         cfg->mode = WS_MODE_CONSUMER;
         if (team.p != NULL) {
             /* Unused in this mode; kept when it fits, like the Go version did. */
             (void)ws_str_copyn(cfg->zt_team, sizeof cfg->zt_team, team.p, team.len);
         }
-    } else if (span_ieq(mode, "zerotrust")) {
-        size_t slen = strlen(TEAM_SUFFIX);
+    } else if (SPAN_IEQ(mode, "zerotrust")) {
+        size_t slen = sizeof TEAM_SUFFIX - 1;
 
         cfg->mode = WS_MODE_ZEROTRUST;
         if (team.p != NULL && team.len >= slen && memcmp(team.p + team.len - slen, TEAM_SUFFIX, slen) == 0) {
@@ -299,7 +337,7 @@ int ws_config_load(ws_config_t *cfg, char *err, size_t err_cap) {
         } else {
             copy_field(&errs, "ZT_TEAM", cfg->zt_team, sizeof cfg->zt_team, team);
         }
-        if (zt_jwt.len == 0 && (zt_id.len == 0 || zt_secret.len == 0)) {
+        if (secret_len(&zt_jwt) == 0 && (secret_len(&zt_id) == 0 || secret_len(&zt_secret) == 0)) {
             add_err(&errs, "zerotrust needs ZT_CLIENT_ID and ZT_CLIENT_SECRET (or a one-off ZT_JWT)");
         }
     } else {
@@ -307,22 +345,22 @@ int ws_config_load(ws_config_t *cfg, char *err, size_t err_cap) {
     }
 
     v = env_or("WARP_EGRESS", "auto");
-    if (span_ieq(v, "auto")) {
+    if (SPAN_IEQ(v, "auto")) {
         cfg->egress = WS_EGRESS_AUTO;
-    } else if (span_ieq(v, "ipv4")) {
+    } else if (SPAN_IEQ(v, "ipv4")) {
         cfg->egress = WS_EGRESS_IPV4;
-    } else if (span_ieq(v, "ipv6")) {
+    } else if (SPAN_IEQ(v, "ipv6")) {
         cfg->egress = WS_EGRESS_IPV6;
     } else {
         add_err_got(&errs, "WARP_EGRESS must be auto, ipv4 or ipv6, got ", v, true);
     }
 
     v = env_or("WARP_ENDPOINT", "auto");
-    if (span_ieq(v, "auto")) {
+    if (SPAN_IEQ(v, "auto")) {
         cfg->endpoint_mode = WS_ENDPOINT_AUTO;
-    } else if (span_ieq(v, "v4")) {
+    } else if (SPAN_IEQ(v, "v4")) {
         cfg->endpoint_mode = WS_ENDPOINT_V4;
-    } else if (span_ieq(v, "v6")) {
+    } else if (SPAN_IEQ(v, "v6")) {
         cfg->endpoint_mode = WS_ENDPOINT_V6;
     } else if (ws_endpoint_parsen(v.p, v.len, &cfg->endpoint) == 0) {
         cfg->endpoint_mode = WS_ENDPOINT_FIXED;
@@ -339,9 +377,9 @@ int ws_config_load(ws_config_t *cfg, char *err, size_t err_cap) {
     cfg->workers = int_env(&errs, "SOCKS_WORKERS", 0, 0, 64);
 
     v = env_or("WARP_RESERVED", "on");
-    if (span_ieq(v, "on") || span_ieq(v, "true") || span_ieq(v, "1") || span_ieq(v, "yes")) {
+    if (SPAN_IEQ(v, "on") || SPAN_IEQ(v, "true") || SPAN_IEQ(v, "1") || SPAN_IEQ(v, "yes")) {
         cfg->reserved = true;
-    } else if (span_ieq(v, "off") || span_ieq(v, "false") || span_ieq(v, "0") || span_ieq(v, "no")) {
+    } else if (SPAN_IEQ(v, "off") || SPAN_IEQ(v, "false") || SPAN_IEQ(v, "0") || SPAN_IEQ(v, "no")) {
         cfg->reserved = false;
     } else {
         add_err_got(&errs, "WARP_RESERVED must be on or off, got ", v, true);
@@ -384,36 +422,36 @@ int ws_config_load(ws_config_t *cfg, char *err, size_t err_cap) {
         }
     }
 
-    if ((user.len == 0) != (pass.len == 0)) {
+    if ((secret_len(&user) == 0) != (secret_len(&pass) == 0)) {
         add_err(&errs, "SOCKS_USER and SOCKS_PASS must be set together");
     }
-    if (!ws_config_valid_credential(ws_buf_cstr(&user), user.len) ||
-        !ws_config_valid_credential(ws_buf_cstr(&pass), pass.len)) {
+    if (!ws_config_valid_credential(secret_ptr(&user), secret_len(&user)) ||
+        !ws_config_valid_credential(secret_ptr(&pass), secret_len(&pass))) {
         add_err(&errs, "SOCKS_USER and SOCKS_PASS must be at most 255 bytes of UTF-8 without control characters");
     } else {
         /* Valid credentials are at most 255 bytes, so both copies fit. */
-        (void)ws_str_copyn(cfg->socks_user, sizeof cfg->socks_user, ws_buf_cstr(&user), user.len);
-        (void)ws_str_copyn(cfg->socks_pass, sizeof cfg->socks_pass, ws_buf_cstr(&pass), pass.len);
+        (void)ws_str_copyn(cfg->socks_user, sizeof cfg->socks_user, secret_ptr(&user), secret_len(&user));
+        (void)ws_str_copyn(cfg->socks_pass, sizeof cfg->socks_pass, secret_ptr(&pass), secret_len(&pass));
     }
 
     v = env_or("LOG_LEVEL", "info");
-    if (span_ieq(v, "debug")) {
+    if (SPAN_IEQ(v, "debug")) {
         cfg->log_level = WS_LOG_DEBUG;
-    } else if (span_ieq(v, "info")) {
+    } else if (SPAN_IEQ(v, "info")) {
         cfg->log_level = WS_LOG_INFO;
-    } else if (span_ieq(v, "warn") || span_ieq(v, "warning")) {
+    } else if (SPAN_IEQ(v, "warn") || SPAN_IEQ(v, "warning")) {
         cfg->log_level = WS_LOG_WARN;
-    } else if (span_ieq(v, "error")) {
+    } else if (SPAN_IEQ(v, "error")) {
         cfg->log_level = WS_LOG_ERROR;
     } else {
         add_err(&errs, "LOG_LEVEL must be debug, info, warn or error");
     }
 
-    ws_buf_free(&zt_id);
-    ws_buf_free(&zt_secret);
-    ws_buf_free(&zt_jwt);
-    ws_buf_free(&user);
-    ws_buf_free(&pass);
+    secret_free(&zt_id);
+    secret_free(&zt_secret);
+    secret_free(&zt_jwt);
+    secret_free(&user);
+    secret_free(&pass);
 
     failed = errs.len > 0 || errs.oom;
     if (failed) {

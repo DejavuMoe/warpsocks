@@ -90,6 +90,10 @@ int ws_nl_put_u32(ws_nl_msg_t *m, uint16_t type, uint32_t v); /* host byte order
 int ws_nl_put_be32(ws_nl_msg_t *m, uint16_t type, uint32_t v); /* network byte order (nf_tables) */
 int ws_nl_put_str(ws_nl_msg_t *m, uint16_t type, const char *s);  /* without the NUL */
 int ws_nl_put_strz(ws_nl_msg_t *m, uint16_t type, const char *s); /* with the NUL */
+/* ws_nl_put_strz for s of known length len (s[len] must be the NUL). */
+int ws_nl_put_strz_len(ws_nl_msg_t *m, uint16_t type, const char *s, size_t len);
+/* ws_nl_put_strz for a string literal: its length is known at compile time. */
+#define WS_NL_PUT_LIT(m, type, lit) ws_nl_put_strz_len((m), (type), (lit), sizeof(lit) - 1)
 /* Opens a nested attribute; OR NLA_F_NESTED into type where the kernel wants it. */
 int ws_nl_nest_begin(ws_nl_msg_t *m, uint16_t type);
 /* Closes the innermost open nest; fails when it grew past 65535 bytes. */
@@ -327,6 +331,26 @@ int ws_nft_delete(char *err, size_t err_cap);
  * it, and the application calls that after the SOCKS server has exited.
  */
 #define WS_PRIO_GUARD 110
+
+/*
+ * Whether a kernel errno from installing an IPv6 rule proves that the kernel
+ * cannot route IPv6 at all (EAFNOSUPPORT, EOPNOTSUPP, ENOPROTOOPT,
+ * EPROTONOSUPPORT). Only then may a failed IPv6 guard be skipped: the
+ * disable_ipv6 sysctl alone proves nothing (an interface can keep its
+ * addresses and routes with conf/all/disable_ipv6 = 1).
+ */
+bool ws_net_errno_means_no_ipv6(int kerr);
+
+/* Whether errno from socket(AF_INET6, ...) proves IPv6 is unavailable (EAFNOSUPPORT, EPROTONOSUPPORT). */
+bool ws_net_socket_errno_means_no_ipv6(int serr);
+
+/*
+ * Whether a failed IPv6 rule install may be skipped: the errno qualifies
+ * (ws_net_errno_means_no_ipv6) AND an independent socket(AF_INET6) probe
+ * confirms the kernel has no IPv6. If AF_INET6 sockets work (IPv6 enabled,
+ * e.g. CONFIG_IPV6_MULTIPLE_TABLES missing) this is false: fail closed.
+ */
+bool ws_net_ipv6_absent(int kerr);
 
 /* ws_net_write_resolv_conf for any path (tests). */
 int ws_net_write_resolv_conf_path(const char *path, const ws_ip_t *dns, size_t n, char *err, size_t err_cap);

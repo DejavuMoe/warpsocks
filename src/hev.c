@@ -312,7 +312,8 @@ static int reap_now(pid_t pid, int *status) {
         r = waitpid(pid, status, WNOHANG);
     } while (r < 0 && errno == EINTR);
     if (r == pid) {
-        return 1;
+        /* A traced child may report a stop/continue: that is not a termination. */
+        return (WIFEXITED(*status) || WIFSIGNALED(*status)) ? 1 : 0;
     }
     if (r == 0) {
         return 0;
@@ -399,35 +400,6 @@ static void status_text(int status, char *buf, size_t cap) {
     }
 }
 
-/* Waits for a child that was already signalled to stop. Returns WS_ERR_STOPPED or an error. */
-static int stop_child(ws_hev_supervisor_t *s, pid_t pid, int pidfd, char *err, size_t err_cap) {
-    int status = 0;
-    int rc;
-
-    if (kill(pid, SIGTERM) != 0 && errno != ESRCH) {
-        char ebuf[128];
-
-        rc = ws_err_set(err, err_cap, "kill %ld: %s", (long)pid, ws_strerror(errno, ebuf, sizeof ebuf));
-        (void)kill(pid, SIGKILL);
-        (void)wait_child(pid, pidfd, NULL, 0, &status);
-        return rc;
-    }
-    rc = wait_child(pid, pidfd, NULL, ws_deadline_after_ms(s->term_grace_ms), &status);
-    if (rc == CHILD_EVENT_TIMEOUT) {
-        (void)kill(pid, SIGKILL);
-        rc = wait_child(pid, pidfd, NULL, 0, &status);
-    }
-    if (rc == CHILD_EVENT_ERROR) {
-        return ws_err_set(err, err_cap, "wait for hev-socks5-server: failed");
-    }
-    return WS_ERR_STOPPED;
-}
-
-/* How long the child may take from fork() to a successful execve(). */
-#define HEV_EXEC_TIMEOUT_MS 5000
-/* Upper bound for the close() loop when close_range(2) is unavailable. */
-#define HEV_CLOSE_FALLBACK_MAX 65536
-
 /* waitpid(pid, status, 0), retried on EINTR. */
 static pid_t wait_blocking(pid_t pid, int *status) {
     pid_t r;
@@ -437,6 +409,110 @@ static pid_t wait_blocking(pid_t pid, int *status) {
     } while (r < 0 && errno == EINTR);
     return r;
 }
+
+/* Whether a blocking waitpid result proves the child is gone: reaped, or not our child (any more). */
+static bool wait_confirms_gone(pid_t r, pid_t pid) { return r == pid || (r < 0 && errno == ECHILD); }
+
+/*
+ * The only way out of a failed wait: SIGKILL, then a blocking waitpid that
+ * is retried on EINTR. True once termination is confirmed (the child was
+ * reaped, or waitpid says it is not ours: ECHILD). False when it cannot be
+ * confirmed; the caller must then treat hev as possibly still running.
+ */
+static bool kill_and_reap(pid_t pid) {
+    int status = 0;
+
+    if (kill(pid, SIGKILL) != 0 && errno != ESRCH) {
+        return false; /* a blocking wait on a child that was not signalled could block forever */
+    }
+    for (;;) {
+        pid_t r = wait_blocking(pid, &status);
+
+        if (r == pid && !WIFEXITED(status) && !WIFSIGNALED(status)) {
+            continue; /* stopped/continued, not terminated: keep waiting */
+        }
+        return wait_confirms_gone(r, pid);
+    }
+}
+
+/*
+ * Waits for a child and ends it: SIGTERM, SIGKILL after term_grace_ms or
+ * when any wait fails. *confirmed tells whether its termination is known.
+ * Returns WS_ERR_STOPPED when it is, otherwise (or when kill failed) an error.
+ */
+static int stop_child(ws_hev_supervisor_t *s, pid_t pid, int pidfd, bool *confirmed, char *err, size_t err_cap) {
+    int status = 0;
+    int rc;
+
+    *confirmed = false;
+    if (kill(pid, SIGTERM) != 0 && errno != ESRCH) {
+        char ebuf[128];
+
+        rc = ws_err_set(err, err_cap, "kill %ld: %s", (long)pid, ws_strerror(errno, ebuf, sizeof ebuf));
+        *confirmed = kill_and_reap(pid);
+        return rc;
+    }
+    rc = wait_child(pid, pidfd, NULL, ws_deadline_after_ms(s->term_grace_ms), &status);
+    if (rc == CHILD_EVENT_EXITED) {
+        *confirmed = true;
+        return WS_ERR_STOPPED;
+    }
+    /* Grace over (TIMEOUT) or the wait itself failed (ERROR): nothing is known until it is killed and reaped. */
+    *confirmed = kill_and_reap(pid);
+    if (!*confirmed) {
+        return ws_err_set(err, err_cap, "cannot confirm hev-socks5-server terminated (pid %ld)", (long)pid);
+    }
+    return WS_ERR_STOPPED;
+}
+
+/*
+ * Phases of one supervised process (run_once). The parent moves strictly
+ * forward and enters CHILD_REAPED only when the child's termination is
+ * confirmed by waitpid (a reaped status, or ECHILD). A failed poll/wait is
+ * never taken for an exit: the child is SIGKILLed and reaped first. If even
+ * that cannot be confirmed, s->child_unreaped is set - the fail-closed
+ * teardown in src/app.c relies on it to keep the routing guard.
+ *
+ *   CHILD_PRE_EXEC  forked, execve() not confirmed: SIGKILL is the only stop
+ *   CHILD_RUNNING   hev-socks5-server runs: wait for its exit or for stop
+ *   CHILD_STOPPING  stop requested: SIGTERM, SIGKILL after term_grace_ms
+ *   CHILD_REAPED    termination confirmed (or flagged child_unreaped)
+ */
+typedef enum hev_child_phase {
+    CHILD_PRE_EXEC = 0,
+    CHILD_RUNNING,
+    CHILD_STOPPING,
+    CHILD_REAPED,
+} hev_child_phase_t;
+
+/*
+ * Phases of the supervisor loop (ws_hev_supervisor_run):
+ *
+ *   SUP_STARTING    run_once is forking/exec'ing hev
+ *   SUP_RUNNING     hev runs (set by run_once once execve succeeded)
+ *   SUP_BACKOFF     hev ended unrequested: waiting before the restart
+ *   SUP_CRASH_LOOP  too many failures in the window: terminal, WS_ERR
+ *   SUP_UNREAPED    a child could not be confirmed dead: terminal, WS_ERR
+ *                   (even when stop is set), never restarts hev
+ *   SUP_STOPPED     the stop token fired: terminal, WS_OK with err cleared
+ *
+ *   STARTING -> RUNNING -> (exit) -> BACKOFF -> STARTING ...
+ *   any --stop--> STOPPED          (exit) --max_fails--> CRASH_LOOP
+ *   STARTING --child unconfirmed--> UNREAPED
+ */
+typedef enum hev_sup_phase {
+    SUP_STARTING = 0,
+    SUP_RUNNING,
+    SUP_BACKOFF,
+    SUP_CRASH_LOOP,
+    SUP_UNREAPED,
+    SUP_STOPPED,
+} hev_sup_phase_t;
+
+/* How long the child may take from fork() to a successful execve(). */
+#define HEV_EXEC_TIMEOUT_MS 5000
+/* Upper bound for the close() loop when close_range(2) is unavailable. */
+#define HEV_CLOSE_FALLBACK_MAX 65536
 
 /*
  * Resolves the program to run. A name with a '/' is used as given;
@@ -616,18 +692,42 @@ static int wait_exec(int rfd, const ws_stop_t *stop, int *child_errno) {
     }
 }
 
-static int run_once(ws_hev_supervisor_t *s, char *err, size_t err_cap) {
+/* The error of a run that never got past CHILD_PRE_EXEC (the child is reaped already). */
+static int pre_exec_error(int rc, int child_errno, int saved_errno, const char *bin_path, char *err,
+                          size_t err_cap) {
+    char ebuf[128];
+
+    if (rc == WS_ERR_STOPPED) {
+        return WS_ERR_STOPPED;
+    }
+    if (rc == WS_ERR_TIMEOUT) {
+        return ws_err_set(err, err_cap, "hev-socks5-server did not start within %dms", HEV_EXEC_TIMEOUT_MS);
+    }
+    if (child_errno == 0) {
+        return ws_err_set(err, err_cap, "read exec status: %s", ws_strerror(saved_errno, ebuf, sizeof ebuf));
+    }
+    return ws_err_set(err, err_cap, "execve %s: %s", bin_path, ws_strerror(child_errno, ebuf, sizeof ebuf));
+}
+
+/*
+ * One supervised run. Returns WS_ERR_STOPPED when the stop token ended it,
+ * otherwise an error describing why hev ended. *sup_phase becomes
+ * SUP_RUNNING once execve succeeded.
+ */
+static int run_once(ws_hev_supervisor_t *s, hev_sup_phase_t *sup_phase, char *err, size_t err_cap) {
     char bin_path[WS_PATH_MAX];
     char **envp = NULL;
     char *argv[3];
     int errpipe[2] = {-1, -1};
     child_plan_t plan;
+    hev_child_phase_t phase;
     pid_t pid;
     int child_errno = 0;
     int status = 0;
     int pidfd = -1;
     long open_max;
     int rc;
+    bool confirmed = false;
     char ebuf[128];
 
     rc = lookup_bin(s->bin, bin_path, sizeof bin_path, err, err_cap);
@@ -679,49 +779,81 @@ static int run_once(ws_hev_supervisor_t *s, char *err, size_t err_cap) {
         child_exec(&plan);
     }
     (void)close(errpipe[1]);
-    rc = wait_exec(errpipe[0], s->stop, &child_errno);
-    if (rc != WS_OK) {
-        int saved = errno;
 
-        (void)close(errpipe[0]);
-        if (rc == WS_ERR_STOPPED || rc == WS_ERR_TIMEOUT || (rc == WS_ERR && child_errno == 0)) {
-            /* Still between fork and exec (or unknown): nothing to shut down gracefully. */
-            (void)kill(pid, SIGKILL);
+    phase = CHILD_PRE_EXEC;
+    while (phase != CHILD_REAPED) {
+        switch (phase) {
+        case CHILD_PRE_EXEC: {
+            int saved;
+
+            rc = wait_exec(errpipe[0], s->stop, &child_errno);
+            saved = errno;
+            (void)close(errpipe[0]);
+            if (rc == WS_OK) {
+                ws_info("hev-socks5-server started", "pid=%ld", (long)pid);
+                pidfd = open_pidfd(pid);
+                *sup_phase = SUP_RUNNING;
+                phase = CHILD_RUNNING;
+                break;
+            }
+            if (rc == WS_ERR_STOPPED || rc == WS_ERR_TIMEOUT || (rc == WS_ERR && child_errno == 0)) {
+                /* Still between fork and exec (or unknown): nothing to shut down gracefully. */
+                confirmed = kill_and_reap(pid);
+            } else {
+                /* The child reported a failure and is exiting by itself. */
+                confirmed = wait_confirms_gone(wait_blocking(pid, &status), pid);
+            }
+            rc = pre_exec_error(rc, child_errno, saved, bin_path, err, err_cap);
+            if (!confirmed) {
+                s->child_unreaped = true;
+                rc = ws_err_set(err, err_cap, "cannot confirm hev-socks5-server terminated (pid %ld)", (long)pid);
+            }
+            phase = CHILD_REAPED;
+            break;
         }
-        (void)wait_blocking(pid, &status);
-        ws_hev_free_child_env(envp);
-        if (rc == WS_ERR_STOPPED) {
-            return WS_ERR_STOPPED;
+        case CHILD_RUNNING:
+            switch (wait_child(pid, pidfd, s->stop, 0, &status)) {
+            case CHILD_EVENT_STOPPED:
+                phase = CHILD_STOPPING;
+                break;
+            case CHILD_EVENT_EXITED:
+                status_text(status, ebuf, sizeof ebuf);
+                rc = ws_err_set(err, err_cap, "%s", ebuf);
+                phase = CHILD_REAPED;
+                break;
+            case CHILD_EVENT_ERROR:
+            case CHILD_EVENT_TIMEOUT: /* no deadline was given: cannot happen, treat as a failed wait */
+            default:
+                /* A failed poll says nothing about hev: end it for certain before anything else happens. */
+                rc = ws_err_set(err, err_cap, "wait for hev-socks5-server: failed");
+                if (!kill_and_reap(pid)) {
+                    s->child_unreaped = true;
+                    rc = ws_err_set(err, err_cap, "cannot confirm hev-socks5-server terminated (pid %ld): "
+                                                  "wait failed", (long)pid);
+                }
+                phase = CHILD_REAPED;
+                break;
+            }
+            break;
+        case CHILD_STOPPING:
+            rc = stop_child(s, pid, pidfd, &confirmed, err, err_cap); /* WS_ERR_STOPPED, or an error */
+            if (!confirmed) {
+                s->child_unreaped = true; /* stop_child already set the error text */
+            }
+            phase = CHILD_REAPED;
+            break;
+        case CHILD_REAPED:
+        default:
+            /* Only an impossible phase gets here: end the walk rather than loop on it. */
+            phase = CHILD_REAPED;
+            break;
         }
-        if (rc == WS_ERR_TIMEOUT) {
-            return ws_err_set(err, err_cap, "hev-socks5-server did not start within %dms", HEV_EXEC_TIMEOUT_MS);
-        }
-        if (child_errno == 0) {
-            return ws_err_set(err, err_cap, "read exec status: %s", ws_strerror(saved, ebuf, sizeof ebuf));
-        }
-        return ws_err_set(err, err_cap, "execve %s: %s", bin_path, ws_strerror(child_errno, ebuf, sizeof ebuf));
-    }
-    (void)close(errpipe[0]);
-    ws_info("hev-socks5-server started", "pid=%ld", (long)pid);
-    pidfd = open_pidfd(pid);
-    rc = wait_child(pid, pidfd, s->stop, 0, &status);
-    if (rc == CHILD_EVENT_STOPPED) {
-        rc = stop_child(s, pid, pidfd, err, err_cap);
-        if (pidfd >= 0) {
-            (void)close(pidfd);
-        }
-        ws_hev_free_child_env(envp);
-        return rc;
     }
     if (pidfd >= 0) {
         (void)close(pidfd);
     }
     ws_hev_free_child_env(envp);
-    if (rc == CHILD_EVENT_ERROR) {
-        return ws_err_set(err, err_cap, "wait for hev-socks5-server: failed");
-    }
-    status_text(status, ebuf, sizeof ebuf);
-    return ws_err_set(err, err_cap, "%s", ebuf);
+    return rc;
 }
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
@@ -747,84 +879,135 @@ static void wait_text(int ms, char *buf, size_t cap) {
     }
 }
 
-int ws_hev_supervisor_run(ws_hev_supervisor_t *s, char *err, size_t err_cap) {
-    int64_t *fails;
-    size_t fail_count = 0;
-    size_t fail_cap;
-    int max_fails;
+/* Crash-loop bookkeeping: failure timestamps inside the sliding window. */
+typedef struct {
+    int64_t *fails; /* capacity max_fails */
+    size_t count;
+    size_t max_fails;
     int backoff_min;
-    int backoff_max;
-    int backoff;
+    int backoff; /* next restart delay in ms */
     int64_t window_ns;
+} sup_acct_t;
+
+/* hev ended (or never started) without being asked to: count the failure, then pick the next
+ * phase (SUP_CRASH_LOOP after max_fails inside the window, else SUP_BACKOFF). Returns rc. */
+static int sup_account_failure(sup_acct_t *a, int64_t start, char *err, size_t err_cap,
+                               hev_sup_phase_t *phase) {
+    int64_t now = ws_time_now_ns();
+
+    if (now - start > a->window_ns) {
+        a->count = 0;
+        a->backoff = a->backoff_min;
+    }
+    a->fails[a->count++] = now;
+    while (a->count > 0 && now - a->fails[0] > a->window_ns) {
+        memmove(a->fails, a->fails + 1, (a->count - 1) * sizeof *a->fails);
+        a->count--;
+    }
+    if (a->count >= a->max_fails) {
+        char last[WS_ERR_MAX];
+
+        (void)ws_str_copy(last, sizeof last, err == NULL || err[0] == '\0' ? "unknown error" : err);
+        *phase = SUP_CRASH_LOOP;
+        return ws_err_set(err, err_cap, "hev-socks5-server keeps crashing: last error: %s", last);
+    }
+    *phase = SUP_BACKOFF;
+    return WS_OK;
+}
+
+int ws_hev_supervisor_run(ws_hev_supervisor_t *s, char *err, size_t err_cap) {
+    sup_acct_t acct = {0};
+    int max_fails;
+    int backoff_max;
+    int64_t start = 0;
+    hev_sup_phase_t phase = SUP_STARTING;
     int rc = WS_OK;
 
     if (s == NULL) {
         return ws_err_set(err, err_cap, "invalid supervisor");
     }
     max_fails = s->max_fails < 1 ? 1 : s->max_fails;
-    backoff_min = s->backoff_min_ms < 0 ? 0 : s->backoff_min_ms;
-    backoff_max = s->backoff_max_ms < backoff_min ? backoff_min : s->backoff_max_ms;
-    window_ns = (int64_t)s->window_ms * 1000000;
-    if (window_ns < 0) {
-        window_ns = 0;
+    acct.max_fails = (size_t)max_fails;
+    acct.backoff_min = s->backoff_min_ms < 0 ? 0 : s->backoff_min_ms;
+    backoff_max = s->backoff_max_ms < acct.backoff_min ? acct.backoff_min : s->backoff_max_ms;
+    acct.window_ns = (int64_t)s->window_ms * 1000000;
+    if (acct.window_ns < 0) {
+        acct.window_ns = 0;
     }
-    fail_cap = (size_t)max_fails;
-    fails = calloc(fail_cap, sizeof *fails);
-    if (fails == NULL) {
+    acct.fails = calloc(acct.max_fails, sizeof *acct.fails);
+    if (acct.fails == NULL) {
         return ws_err_set(err, err_cap, "out of memory");
     }
-    backoff = backoff_min;
-    for (;;) {
-        int64_t start = ws_time_now_ns();
-        int64_t now;
-
-        rc = run_once(s, err, err_cap);
-        if (ws_stop_is_set(s->stop)) {
-            rc = WS_OK;
+    acct.backoff = acct.backoff_min;
+    s->child_unreaped = false;
+    while (phase != SUP_STOPPED && phase != SUP_CRASH_LOOP && phase != SUP_UNREAPED) {
+        switch (phase) {
+        case SUP_STARTING:
+            start = ws_time_now_ns();
+            rc = run_once(s, &phase, err, err_cap); /* -> SUP_RUNNING once hev exec'd */
+            if (s->child_unreaped) {
+                /* hev may still run: never restart it, never report a clean stop, even if stop is set. */
+                rc = WS_ERR;
+                phase = SUP_UNREAPED;
+                break;
+            }
+            if (ws_stop_is_set(s->stop)) {
+                phase = SUP_STOPPED;
+                break;
+            }
+            rc = sup_account_failure(&acct, start, err, err_cap, &phase);
             break;
-        }
-        now = ws_time_now_ns();
-        if (now - start > window_ns) {
-            fail_count = 0;
-            backoff = backoff_min;
-        }
-        fails[fail_count++] = now;
-        while (fail_count > 0 && now - fails[0] > window_ns) {
-            memmove(fails, fails + 1, (fail_count - 1) * sizeof *fails);
-            fail_count--;
-        }
-        if (fail_count >= (size_t)max_fails) {
-            char last[WS_ERR_MAX];
-
-            (void)ws_str_copy(last, sizeof last, err == NULL || err[0] == '\0' ? "unknown error" : err);
-            rc = ws_err_set(err, err_cap, "hev-socks5-server keeps crashing: last error: %s", last);
+        case SUP_RUNNING:
+            /* run_once only reports it while it runs; returning to the loop here means it already ended. */
+            phase = SUP_STARTING;
             break;
-        }
-        {
+        case SUP_BACKOFF: {
             char inbuf[32];
+
+            int backoff = acct.backoff;
 
             wait_text(backoff, inbuf, sizeof inbuf);
             ws_error("hev-socks5-server exited, restarting", "err=%s in=%s",
                      err == NULL || err[0] == '\0' ? "unknown error" : err, inbuf);
-        }
-        rc = ws_stop_wait(s->stop, backoff);
-        if (rc == WS_ERR_STOPPED) {
-            rc = WS_OK;
-            break;
-        }
-        if (rc != WS_OK) {
-            rc = ws_err_set(err, err_cap, "wait for restart backoff: failed");
-            break;
-        }
-        if (backoff > backoff_max - backoff || backoff > backoff_max / 2) {
-            backoff = backoff_max;
-        } else {
-            backoff *= 2;
-            if (backoff > backoff_max) {
-                backoff = backoff_max;
+            rc = ws_stop_wait(s->stop, backoff);
+            if (rc == WS_ERR_STOPPED) {
+                phase = SUP_STOPPED;
+                break;
             }
+            if (rc != WS_OK) {
+                rc = ws_err_set(err, err_cap, "wait for restart backoff: failed");
+                phase = SUP_CRASH_LOOP; /* cannot pace restarts: give up rather than spin */
+                break;
+            }
+            if (backoff > backoff_max - backoff || backoff > backoff_max / 2) {
+                backoff = backoff_max;
+            } else {
+                backoff *= 2;
+                if (backoff > backoff_max) {
+                    backoff = backoff_max;
+                }
+            }
+            acct.backoff = backoff;
+            phase = SUP_STARTING;
+            break;
+        }
+        case SUP_CRASH_LOOP:
+        case SUP_UNREAPED:
+        case SUP_STOPPED:
+        default:
+            /* The loop condition excludes the terminal phases: only an impossible phase gets here. */
+            rc = ws_err_set(err, err_cap, "hev supervisor: invalid state");
+            phase = SUP_CRASH_LOOP;
+            break;
         }
     }
-    free(fails);
+    if (phase == SUP_STOPPED) {
+        /* A requested stop is a clean end: no error code, no stale text from an earlier crash. */
+        rc = WS_OK;
+        if (err != NULL && err_cap > 0) {
+            err[0] = '\0';
+        }
+    }
+    free(acct.fails);
     return rc;
 }

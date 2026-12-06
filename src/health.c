@@ -168,10 +168,6 @@ bool ws_dns_is_answer(const uint8_t *pkt, size_t len, const uint8_t id[2]) {
     return pkt != NULL && id != NULL && len >= 12 && pkt[0] == id[0] && pkt[1] == id[1] && (pkt[2] & 0x80) != 0;
 }
 
-static bool key_is(const char *key, size_t key_len, const char *want) {
-    return strlen(want) == key_len && memcmp(key, want, key_len) == 0;
-}
-
 static void copy_value(char *dst, size_t cap, const char *src, size_t len) {
     if (cap == 0) {
         return;
@@ -194,37 +190,57 @@ void ws_trace_parse(const char *body, size_t len, ws_trace_t *out) {
         return;
     }
     while (pos < len) {
-        size_t end = pos;
-        size_t eq;
-        size_t line_end;
-        const char *line;
+        const char *line = body + pos;
+        const char *nl = memchr(line, '\n', len - pos);
+        size_t end = nl != NULL ? (size_t)(nl - body) : len;
+        size_t line_len = end - pos;
+        const char *eq;
 
-        while (end < len && body[end] != '\n') {
-            end++;
+        if (line_len > 0 && line[line_len - 1] == '\r') {
+            line_len--;
         }
-        line = body + pos;
-        line_end = end;
-        if (line_end > pos && body[line_end - 1] == '\r') {
-            line_end--;
-        }
-        for (eq = pos; eq < line_end && body[eq] != '='; eq++) {
-        }
-        if (eq < line_end) {
-            const char *key = line;
-            size_t key_len = eq - pos;
-            const char *value = body + eq + 1;
-            size_t value_len = line_end - eq - 1;
+        eq = memchr(line, '=', line_len);
+        if (eq != NULL) {
+            size_t key_len = (size_t)(eq - line);
+            const char *value = eq + 1;
+            size_t value_len = line_len - key_len - 1;
+            char *dst = NULL;
+            size_t cap = 0;
 
-            if (key_is(key, key_len, "ip")) {
-                copy_value(out->ip, sizeof out->ip, value, value_len);
-            } else if (key_is(key, key_len, "warp")) {
-                copy_value(out->warp, sizeof out->warp, value, value_len);
-            } else if (key_is(key, key_len, "gateway")) {
-                copy_value(out->gateway, sizeof out->gateway, value, value_len);
-            } else if (key_is(key, key_len, "colo")) {
-                copy_value(out->colo, sizeof out->colo, value, value_len);
-            } else if (key_is(key, key_len, "loc")) {
-                copy_value(out->loc, sizeof out->loc, value, value_len);
+            /* Dispatch on the key's length first: one memcmp at most. */
+            switch (key_len) {
+            case 2:
+                if (memcmp(line, "ip", 2) == 0) {
+                    dst = out->ip;
+                    cap = sizeof out->ip;
+                }
+                break;
+            case 3:
+                if (memcmp(line, "loc", 3) == 0) {
+                    dst = out->loc;
+                    cap = sizeof out->loc;
+                }
+                break;
+            case 4:
+                if (memcmp(line, "warp", 4) == 0) {
+                    dst = out->warp;
+                    cap = sizeof out->warp;
+                } else if (memcmp(line, "colo", 4) == 0) {
+                    dst = out->colo;
+                    cap = sizeof out->colo;
+                }
+                break;
+            case 7:
+                if (memcmp(line, "gateway", 7) == 0) {
+                    dst = out->gateway;
+                    cap = sizeof out->gateway;
+                }
+                break;
+            default:
+                break;
+            }
+            if (dst != NULL) {
+                copy_value(dst, cap, value, value_len);
             }
         }
         pos = end + (end < len ? 1 : 0);

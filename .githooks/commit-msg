@@ -1,0 +1,60 @@
+#!/bin/sh
+set -eu
+
+required='Co-Authored-By: Codex with DeepSeek v4.1 Flash (1M context) <noreply@openai.com>'
+
+if git rev-parse --verify --quiet MERGE_HEAD >/dev/null; then
+    exit 0
+fi
+
+if awk -v required="$required" '
+{
+    sub(/\r$/, "")
+    if ($0 ~ /^# -+ >8 -+$/) exit
+    if ($0 ~ /^#/) next
+    if ($0 ~ /^[[:space:]]*$/) {
+        in_paragraph = 0
+        next
+    }
+    if (!paragraphs && $0 ~ /^(Merge |fixup! |squash! |amend! )/) {
+        exempt = 1
+        exit
+    }
+    if (!in_paragraph) {
+        paragraphs++
+        in_paragraph = 1
+        exact = 0
+        invalid = 0
+        previous_trailer = 0
+        previous_coauthor = 0
+    }
+
+    # Git trailer keys may have whitespace before the colon.
+    if ($0 ~ /^[[:alnum:]-]+[[:blank:]]*:/) {
+        previous_trailer = 1
+        previous_coauthor = tolower($0) ~ /^co-authored-by[[:blank:]]*:/
+        if (previous_coauthor) coauthors++
+        if ($0 == required) exact++
+    } else if ($0 !~ /^[[:blank:]]/ || !previous_trailer || previous_coauthor) {
+        invalid = 1
+    }
+}
+END {
+    exit !(exempt || (paragraphs >= 2 && coauthors == 1 && exact == 1 && !invalid))
+}
+' "$1"; then
+    exit 0
+fi
+
+cat >&2 <<EOF
+commit-msg: End the commit message with a trailer block separated from the body by a blank line.
+Include exactly one Co-Authored-By line, matching this text verbatim:
+
+$required
+
+Remove any existing incorrect or duplicate Co-Authored-By lines, then add
+the line above or pass it directly:
+
+git commit --trailer "$required"
+EOF
+exit 1

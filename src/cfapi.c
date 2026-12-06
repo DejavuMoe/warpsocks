@@ -126,7 +126,7 @@ static int api_call(const ws_cfapi_client_t *c, bool consumer, const char *metho
                     const char *token, const char *jwt, ws_json_t *json, ws_cf_device_t *device,
                     ws_cf_account_t *account, ws_cf_api_err_t *api_err, char *err, size_t cap)
 {
-    if (api_err) *api_err = (ws_cf_api_err_t){0};
+    ws_cf_api_err_clear(api_err);
     ws_http_header_t h[5];
     size_t count = 0;
     if (consumer) {
@@ -185,7 +185,7 @@ static int api_call(const ws_cfapi_client_t *c, bool consumer, const char *metho
 static int registration(const ws_cfapi_client_t *c, bool consumer, const char *jwt, ws_json_t *body,
                         int encode, ws_cf_device_t *out, ws_cf_api_err_t *ae, char *err, size_t cap)
 {
-    if (ae) *ae = (ws_cf_api_err_t){0};
+    ws_cf_api_err_clear(ae);
     int rc = encode < 0 ? ws_err_set(err, cap, "encode registration request: out of memory") :
         api_call(c, consumer, "POST", consumer ? "/" WS_CF_CONSUMER_VERSION "/reg" : "/v0/reg",
                  NULL, jwt, body, out, NULL, ae, err, cap);
@@ -196,7 +196,7 @@ static int registration(const ws_cfapi_client_t *c, bool consumer, const char *j
 int ws_cfapi_register_consumer(const ws_cfapi_client_t *c, const char *key, ws_cf_device_t *out,
                                ws_cf_api_err_t *ae, char *err, size_t cap)
 {
-    if (ae) *ae = (ws_cf_api_err_t){0};
+    ws_cf_api_err_clear(ae);
     char tos[WS_RFC3339_MAX];
     if (ws_time_format_rfc3339_now(tos, sizeof(tos)) < 0)
         return ws_err_set(err, cap, "format registration time");
@@ -217,6 +217,7 @@ int ws_cfapi_register_consumer(const ws_cfapi_client_t *c, const char *key, ws_c
 int ws_cfapi_register_zt(const ws_cfapi_client_t *c, const char *jwt, const ws_cf_zt_reg_req_t *req,
                          ws_cf_device_t *out, ws_cf_api_err_t *ae, char *err, size_t cap)
 {
+    ws_cf_api_err_clear(ae);
     ws_json_t *obj = ws_json_new_obj();
     int rc = ws_json_obj_set_str(obj, "type", req->type);
     rc |= ws_json_obj_set_str(obj, "key", req->key);
@@ -231,7 +232,7 @@ static int existing(const ws_cfapi_client_t *c, bool consumer, const char *metho
                     const char *id, const char *token, const char *license, ws_cf_device_t *device,
                     ws_cf_account_t *account, ws_cf_api_err_t *ae, char *err, size_t cap)
 {
-    if (ae) *ae = (ws_cf_api_err_t){0};
+    ws_cf_api_err_clear(ae);
     ws_buf_t path;
     ws_buf_init(&path, API_PATH_LIMIT);
     int rc;
@@ -262,30 +263,35 @@ static int existing(const ws_cfapi_client_t *c, bool consumer, const char *metho
 int ws_cfapi_get_consumer(const ws_cfapi_client_t *c, const char *id, const char *token, ws_cf_device_t *out,
                           ws_cf_api_err_t *ae, char *err, size_t cap)
 {
+    ws_cf_api_err_clear(ae);
     return existing(c, true, "GET", NULL, id, token, NULL, out, NULL, ae, err, cap);
 }
 
 int ws_cfapi_set_license(const ws_cfapi_client_t *c, const char *id, const char *token, const char *license,
                          ws_cf_account_t *out, ws_cf_api_err_t *ae, char *err, size_t cap)
 {
+    ws_cf_api_err_clear(ae);
     return existing(c, true, "PUT", NULL, id, token, license, NULL, out, ae, err, cap);
 }
 
 int ws_cfapi_delete_consumer(const ws_cfapi_client_t *c, const char *id, const char *token,
                              ws_cf_api_err_t *ae, char *err, size_t cap)
 {
+    ws_cf_api_err_clear(ae);
     return existing(c, true, "DELETE", NULL, id, token, NULL, NULL, NULL, ae, err, cap);
 }
 
 int ws_cfapi_get_zt(const ws_cfapi_client_t *c, const char *account_id, const char *id, const char *token,
                     ws_cf_device_t *out, ws_cf_api_err_t *ae, char *err, size_t cap)
 {
+    ws_cf_api_err_clear(ae);
     return existing(c, false, "GET", account_id, id, token, NULL, out, NULL, ae, err, cap);
 }
 
 int ws_cfapi_delete_zt(const ws_cfapi_client_t *c, const char *account_id, const char *id, const char *token,
                        ws_cf_api_err_t *ae, char *err, size_t cap)
 {
+    ws_cf_api_err_clear(ae);
     return existing(c, false, "DELETE", account_id, id, token, NULL, NULL, NULL, ae, err, cap);
 }
 
@@ -311,9 +317,8 @@ int ws_cfapi_fetch_access_jwt(const ws_cfapi_client_t *c, const char *team, cons
             rc = ws_err_set(err, cap, "access rejected the service token (HTTP 403): check ZT_CLIENT_ID/SECRET "
                             "and that a device enrollment rule with the Service Auth action includes it");
         } else if (resp.status < 300 || resp.status >= 400) {
-            const char *body = ws_buf_cstr(&resp.body);
-            rc = ws_err_set(err, cap, "access /warp: unexpected HTTP %d: %.200s%s", resp.status,
-                            body, resp.body.len > 200 ? "..." : "");
+            /* The body is not quoted: it may echo the service token or a JWT. */
+            rc = ws_err_set(err, cap, "access /warp: unexpected HTTP %d", resp.status);
         } else {
             rc = ws_cfapi_token_from_warp_url(resp.location, jwt_out, err, cap);
             if (rc < 0) rc = ws_err_prefix(err, cap, "access /warp redirect");

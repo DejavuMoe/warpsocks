@@ -543,9 +543,18 @@ const char *ws_trim_span(const char *s, size_t len, size_t *out_len) {
         return "";
     }
     while (start < end) {
+        unsigned char c = (unsigned char)s[start];
         uint32_t cp;
-        size_t n = ws_utf8_decode(s + start, end - start, &cp);
+        size_t n;
 
+        if (c < 0x80) { /* ASCII: no UTF-8 decoding needed */
+            if (!is_unicode_space(c)) {
+                break;
+            }
+            start++;
+            continue;
+        }
+        n = ws_utf8_decode(s + start, end - start, &cp);
         if (n == 0 || !is_unicode_space(cp)) {
             break;
         }
@@ -553,10 +562,18 @@ const char *ws_trim_span(const char *s, size_t len, size_t *out_len) {
     }
     while (end > start) {
         /* Find the start of the last character: at most 3 continuation bytes back. */
+        unsigned char c = (unsigned char)s[end - 1];
         size_t back = 1;
         uint32_t cp;
         size_t n;
 
+        if (c < 0x80) {
+            if (!is_unicode_space(c)) {
+                break;
+            }
+            end--;
+            continue;
+        }
         while (back < 4 && back < end - start && (((unsigned char)s[end - back]) & 0xc0) == 0x80) {
             back++;
         }
@@ -992,21 +1009,137 @@ int ws_ip_bit_len(const ws_ip_t *ip) {
     return ip->family == AF_INET ? 32 : ip->family == AF_INET6 ? 128 : 0;
 }
 
-/* Appends to a small fixed buffer; *pos stays <= cap - 1. */
-static void put_str(char *buf, size_t cap, size_t *pos, const char *s) {
-    size_t len = strlen(s);
-
-    if (*pos + len < cap) {
-        memcpy(buf + *pos, s, len + 1);
-        *pos += len;
-    } else {
-        *pos = cap; /* mark overflow */
+/*
+ * Manual decimal / hex writers for the formatters below. Each writes into a
+ * buffer the caller has sized for the worst case and returns the number of
+ * bytes written; none adds a NUL. They replace snprintf on these paths.
+ */
+static size_t put_dec_u8(char *p, unsigned v) {
+    if (v >= 100) {
+        p[0] = (char)('0' + v / 100);
+        p[1] = (char)('0' + v / 10 % 10);
+        p[2] = (char)('0' + v % 10);
+        return 3;
     }
+    if (v >= 10) {
+        p[0] = (char)('0' + v / 10);
+        p[1] = (char)('0' + v % 10);
+        return 2;
+    }
+    p[0] = (char)('0' + v);
+    return 1;
+}
+
+static size_t put_dec_u32(char *p, uint32_t v) {
+    char t[10];
+    size_t n = 0, i;
+
+    do {
+        t[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v != 0);
+    for (i = 0; i < n; i++) {
+        p[i] = t[n - 1 - i];
+    }
+    return n;
+}
+
+/* Exactly `width` decimal digits, zero-padded (v < 10^width). */
+static void put_dec_fixed(char *p, uint32_t v, size_t width) {
+    while (width > 0) {
+        p[--width] = (char)('0' + v % 10);
+        v /= 10;
+    }
+}
+
+/* Lowercase hex without leading zeros, like "%x" of a 16-bit value. */
+static size_t put_hex16(char *p, unsigned v) {
+    static const char hex[] = "0123456789abcdef";
+    size_t n = v >= 0x1000 ? 4 : v >= 0x100 ? 3 : v >= 0x10 ? 2 : 1, i;
+
+    for (i = n; i > 0; i--) {
+        p[i - 1] = hex[v & 0x0f];
+        v >>= 4;
+    }
+    return n;
+}
+
+static size_t put_dotted_quad(char *p, const uint8_t *a) {
+    size_t n = put_dec_u8(p, a[0]);
+
+    p[n++] = '.';
+    n += put_dec_u8(p + n, a[1]);
+    p[n++] = '.';
+    n += put_dec_u8(p + n, a[2]);
+    p[n++] = '.';
+    n += put_dec_u8(p + n, a[3]);
+    return n;
+}
+
+/*
+ * Copies src[0..n) into buf with ws_str_copy semantics: on truncation the
+ * longest prefix that fits is kept and -1 is returned.
+ */
+static int copy_out(char *buf, size_t cap, const char *src, size_t n) {
+    if (n >= cap) {
+        memcpy(buf, src, cap - 1);
+        buf[cap - 1] = '\0';
+        return -1;
+    }
+    memcpy(buf, src, n);
+    buf[n] = '\0';
+    return 0;
+}
+
+/* Text form of a valid ip into p (room for WS_IP_STR_MAX). Returns its length; no NUL. */
+static size_t ip_format_raw(const ws_ip_t *ip, char *p) {
+    unsigned groups[8];
+    int best_start = -1, best_len = 0, i;
+    size_t n = 0;
+
+    if (ip->family == AF_INET) {
+        return put_dotted_quad(p, ip->addr.v4);
+    }
+    if (memcmp(ip->addr.v6, v4_mapped_prefix, 12) == 0) {
+        memcpy(p, "::ffff:", 7);
+        return 7 + put_dotted_quad(p + 7, ip->addr.v6 + 12);
+    }
+    for (i = 0; i < 8; i++) {
+        groups[i] = ((unsigned)ip->addr.v6[2 * i] << 8) | ip->addr.v6[2 * i + 1];
+    }
+    /* Longest run of zero groups, at least two long, first one wins. */
+    i = 0;
+    while (i < 8) {
+        int j = i;
+
+        while (j < 8 && groups[j] == 0) {
+            j++;
+        }
+        if (j - i >= 2 && j - i > best_len) {
+            best_start = i;
+            best_len = j - i;
+        }
+        i = j > i ? j : i + 1;
+    }
+    i = 0;
+    while (i < 8) {
+        if (i == best_start) {
+            p[n++] = ':';
+            p[n++] = ':';
+            i += best_len;
+            continue;
+        }
+        if (i > 0 && i != best_start + best_len) {
+            p[n++] = ':';
+        }
+        n += put_hex16(p + n, groups[i]);
+        i++;
+    }
+    return n;
 }
 
 int ws_ip_format(const ws_ip_t *ip, char *buf, size_t cap) {
     char tmp[WS_IP_STR_MAX];
-    size_t pos = 0;
 
     if (buf == NULL || cap == 0) {
         return -1;
@@ -1015,51 +1148,11 @@ int ws_ip_format(const ws_ip_t *ip, char *buf, size_t cap) {
         (void)ws_str_copy(buf, cap, "invalid IP");
         return -1;
     }
-    tmp[0] = '\0';
-    if (ip->family == AF_INET) {
-        (void)snprintf(tmp, sizeof tmp, "%u.%u.%u.%u", ip->addr.v4[0], ip->addr.v4[1], ip->addr.v4[2], ip->addr.v4[3]);
-    } else if (memcmp(ip->addr.v6, v4_mapped_prefix, 12) == 0) {
-        (void)snprintf(tmp, sizeof tmp, "::ffff:%u.%u.%u.%u", ip->addr.v6[12], ip->addr.v6[13], ip->addr.v6[14],
-                       ip->addr.v6[15]);
-    } else {
-        unsigned groups[8];
-        int best_start = -1, best_len = 0, i;
-
-        for (i = 0; i < 8; i++) {
-            groups[i] = ((unsigned)ip->addr.v6[2 * i] << 8) | ip->addr.v6[2 * i + 1];
-        }
-        /* Longest run of zero groups, at least two long, first one wins. */
-        i = 0;
-        while (i < 8) {
-            int j = i;
-
-            while (j < 8 && groups[j] == 0) {
-                j++;
-            }
-            if (j - i >= 2 && j - i > best_len) {
-                best_start = i;
-                best_len = j - i;
-            }
-            i = j > i ? j : i + 1;
-        }
-        i = 0;
-        while (i < 8) {
-            char grp[8];
-
-            if (i == best_start) {
-                put_str(tmp, sizeof tmp, &pos, "::");
-                i += best_len;
-                continue;
-            }
-            if (i > 0 && i != best_start + best_len) {
-                put_str(tmp, sizeof tmp, &pos, ":");
-            }
-            (void)snprintf(grp, sizeof grp, "%x", groups[i] & 0xffffu);
-            put_str(tmp, sizeof tmp, &pos, grp);
-            i++;
-        }
+    if (cap >= WS_IP_STR_MAX) {
+        buf[ip_format_raw(ip, buf)] = '\0';
+        return 0;
     }
-    return ws_str_copy(buf, cap, tmp);
+    return copy_out(buf, cap, tmp, ip_format_raw(ip, tmp));
 }
 
 int ws_endpoint_parsen(const char *s, size_t len, ws_endpoint_t *out) {
@@ -1113,22 +1206,32 @@ int ws_endpoint_parse(const char *s, ws_endpoint_t *out) {
 }
 
 int ws_endpoint_format(const ws_endpoint_t *ep, char *buf, size_t cap) {
-    char ip[WS_IP_STR_MAX];
-    char tmp[WS_ENDPOINT_STR_MAX + 8];
+    char tmp[WS_ENDPOINT_STR_MAX];
+    char *p;
+    size_t n = 0;
 
     if (buf == NULL || cap == 0) {
         return -1;
     }
-    if (ep == NULL || ws_ip_format(&ep->ip, ip, sizeof ip) != 0) {
+    if (ep == NULL || !ws_ip_is_valid(&ep->ip)) {
         (void)ws_str_copy(buf, cap, "invalid AddrPort");
         return -1;
     }
+    p = cap >= WS_ENDPOINT_STR_MAX ? buf : tmp;
     if (ep->ip.family == AF_INET6) {
-        (void)snprintf(tmp, sizeof tmp, "[%s]:%u", ip, (unsigned)ep->port);
+        p[n++] = '[';
+        n += ip_format_raw(&ep->ip, p + n);
+        p[n++] = ']';
     } else {
-        (void)snprintf(tmp, sizeof tmp, "%s:%u", ip, (unsigned)ep->port);
+        n = ip_format_raw(&ep->ip, p);
     }
-    return ws_str_copy(buf, cap, tmp);
+    p[n++] = ':';
+    n += put_dec_u32(p + n, ep->port);
+    if (p == buf) {
+        buf[n] = '\0';
+        return 0;
+    }
+    return copy_out(buf, cap, tmp, n);
 }
 
 bool ws_endpoint_equal(const ws_endpoint_t *a, const ws_endpoint_t *b) {
@@ -1260,30 +1363,52 @@ int ws_b64_encode(const uint8_t *in, size_t in_len, ws_b64_variant_t variant, ch
     return 0;
 }
 
-static int b64_val(char ch, bool url) {
-    unsigned char c = (unsigned char)ch;
+/*
+ * Decoding tables: the 6-bit value of an alphabet byte, -1 (bit 7 set) for
+ * every other byte. One lookup per character and one bit-7 test per quartet.
+ */
+static const int8_t b64_dec_std[256] = {
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 62, -1, -1, -1, 63,
+    52, 53, 54, 55, 56, 57, 58, 59, 60, 61, -1, -1, -1, -1, -1, -1,
+    -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, -1, -1, -1, -1, -1,
+    -1, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+    41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+};
 
-    if (c >= 'A' && c <= 'Z') {
-        return c - 'A';
-    }
-    if (c >= 'a' && c <= 'z') {
-        return c - 'a' + 26;
-    }
-    if (c >= '0' && c <= '9') {
-        return c - '0' + 52;
-    }
-    if (c == (url ? '-' : '+')) {
-        return 62;
-    }
-    if (c == (url ? '_' : '/')) {
-        return 63;
-    }
-    return -1;
-}
+static const int8_t b64_dec_url[256] = {
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 62, -1, -1,
+    52, 53, 54, 55, 56, 57, 58, 59, 60, 61, -1, -1, -1, -1, -1, -1,
+    -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, -1, -1, -1, -1, 63,
+    -1, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+    41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+};
 
 int ws_b64_decode(const char *in, size_t in_len, ws_b64_variant_t variant, uint8_t *out, size_t out_cap,
                   size_t *out_len) {
-    bool url = variant == WS_B64_URL_RAW;
+    const int8_t *lut = variant == WS_B64_URL_RAW ? b64_dec_url : b64_dec_std;
+    const unsigned char *u = (const unsigned char *)in;
     size_t n = in_len, need, i, o = 0, rem;
 
     if (out_len != NULL) {
@@ -1312,33 +1437,33 @@ int ws_b64_decode(const char *in, size_t in_len, ws_b64_variant_t variant, uint8
         goto fail;
     }
     for (i = 0; i + 4 <= n; i += 4) {
-        int a = b64_val(in[i], url), b = b64_val(in[i + 1], url);
-        int c = b64_val(in[i + 2], url), d = b64_val(in[i + 3], url);
+        uint32_t a = (uint8_t)lut[u[i]], b = (uint8_t)lut[u[i + 1]];
+        uint32_t c = (uint8_t)lut[u[i + 2]], d = (uint8_t)lut[u[i + 3]];
         uint32_t v;
 
-        if (a < 0 || b < 0 || c < 0 || d < 0) {
+        if (((a | b | c | d) & 0x80) != 0) {
             goto fail;
         }
-        v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
+        v = (a << 18) | (b << 12) | (c << 6) | d;
         out[o++] = (uint8_t)(v >> 16);
         out[o++] = (uint8_t)((v >> 8) & 0xff);
         out[o++] = (uint8_t)(v & 0xff);
     }
     if (rem == 2) {
-        int a = b64_val(in[i], url), b = b64_val(in[i + 1], url);
+        uint32_t a = (uint8_t)lut[u[i]], b = (uint8_t)lut[u[i + 1]];
 
-        if (a < 0 || b < 0 || (b & 0x0f) != 0) {
+        if (((a | b) & 0x80) != 0 || (b & 0x0f) != 0) {
             goto fail;
         }
-        out[o++] = (uint8_t)(((unsigned)a << 2) | ((unsigned)b >> 4));
+        out[o++] = (uint8_t)((a << 2) | (b >> 4));
     } else if (rem == 3) {
-        int a = b64_val(in[i], url), b = b64_val(in[i + 1], url), c = b64_val(in[i + 2], url);
+        uint32_t a = (uint8_t)lut[u[i]], b = (uint8_t)lut[u[i + 1]], c = (uint8_t)lut[u[i + 2]];
 
-        if (a < 0 || b < 0 || c < 0 || (c & 0x03) != 0) {
+        if (((a | b | c) & 0x80) != 0 || (c & 0x03) != 0) {
             goto fail;
         }
-        out[o++] = (uint8_t)(((unsigned)a << 2) | ((unsigned)b >> 4));
-        out[o++] = (uint8_t)((((unsigned)b & 0x0f) << 4) | ((unsigned)c >> 2));
+        out[o++] = (uint8_t)((a << 2) | (b >> 4));
+        out[o++] = (uint8_t)(((b & 0x0f) << 4) | (c >> 2));
     }
     if (out_len != NULL) {
         *out_len = o;
@@ -1381,11 +1506,17 @@ int64_t ws_wall_now_sec(void) {
 
 int64_t ws_wall_now_ns(void) {
     struct timespec ts;
+    int64_t ns;
 
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
         return 0;
     }
-    return (int64_t)ts.tv_sec * NSEC_PER_SEC + (int64_t)ts.tv_nsec;
+    /* A clock outside the int64 nanosecond range saturates instead of overflowing. */
+    if (__builtin_mul_overflow((int64_t)ts.tv_sec, NSEC_PER_SEC, &ns) ||
+        __builtin_add_overflow(ns, (int64_t)ts.tv_nsec, &ns)) {
+        return ts.tv_sec < 0 ? INT64_MIN : INT64_MAX;
+    }
+    return ns;
 }
 
 int64_t ws_deadline_after_ms(int64_t ms) {
@@ -1466,7 +1597,7 @@ static int civil_from_epoch(int64_t epoch_sec, civil_time_t *c) {
 int ws_time_format_rfc3339_ns(int64_t epoch_sec, int32_t nsec, char *buf, size_t cap) {
     char tmp[WS_RFC3339_MAX];
     civil_time_t c;
-    int n;
+    size_t n = 19;
 
     if (buf == NULL || cap == 0) {
         return -1;
@@ -1475,31 +1606,30 @@ int ws_time_format_rfc3339_ns(int64_t epoch_sec, int32_t nsec, char *buf, size_t
     if (nsec < 0 || nsec > 999999999 || civil_from_epoch(epoch_sec, &c) != 0) {
         return -1;
     }
-    n = snprintf(tmp, sizeof tmp, "%04d-%02u-%02uT%02u:%02u:%02u", c.year, c.month, c.day, c.hour, c.min, c.sec);
-    if (n < 0 || (size_t)n >= sizeof tmp) {
-        return -1;
-    }
+    /* "YYYY-MM-DDTHH:MM:SS"; civil_from_epoch bounds the year to 0000..9999. */
+    put_dec_fixed(tmp, (uint32_t)c.year, 4);
+    tmp[4] = '-';
+    put_dec_fixed(tmp + 5, c.month, 2);
+    tmp[7] = '-';
+    put_dec_fixed(tmp + 8, c.day, 2);
+    tmp[10] = 'T';
+    put_dec_fixed(tmp + 11, c.hour, 2);
+    tmp[13] = ':';
+    put_dec_fixed(tmp + 14, c.min, 2);
+    tmp[16] = ':';
+    put_dec_fixed(tmp + 17, c.sec, 2);
     if (nsec != 0) {
-        char frac[16];
-        size_t flen;
+        size_t flen = 9;
 
-        (void)snprintf(frac, sizeof frac, ".%09ld", (long)nsec);
-        flen = strlen(frac);
-        while (flen > 0 && frac[flen - 1] == '0') {
-            frac[--flen] = '\0';
+        tmp[n++] = '.';
+        put_dec_fixed(tmp + n, (uint32_t)nsec, 9);
+        while (tmp[n + flen - 1] == '0') {
+            flen--; /* nsec != 0: at least one digit stays */
         }
-        if ((size_t)n + flen >= sizeof tmp) {
-            return -1;
-        }
-        memcpy(tmp + n, frac, flen + 1);
-        n += (int)flen;
+        n += flen;
     }
-    if ((size_t)n + 1 >= sizeof tmp) {
-        return -1;
-    }
-    tmp[n] = 'Z';
-    tmp[n + 1] = '\0';
-    return ws_str_copy(buf, cap, tmp);
+    tmp[n++] = 'Z';
+    return copy_out(buf, cap, tmp, n);
 }
 
 int ws_time_format_rfc3339(int64_t epoch_sec, char *buf, size_t cap) {
@@ -2338,12 +2468,34 @@ int ws_read_file(const char *path, size_t max_bytes, ws_buf_t *out, char *err, s
     }
     start = out->len;
     was_oom = out->oom;
-    fd = open(path, O_RDONLY | O_CLOEXEC);
+    /*
+     * O_NONBLOCK: a FIFO without a writer would block open() forever (a
+     * *_FILE secret is read before any signal handler is installed).
+     * O_NOCTTY: a terminal never becomes the controlling one. Only regular
+     * files are read; for those O_NONBLOCK changes nothing.
+     */
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
         saved = errno;
         (void)ws_err_set(err, err_cap, "open %s: %s", path, ws_strerror(saved, ebuf, sizeof ebuf));
         errno = saved;
         return WS_ERR;
+    }
+    {
+        struct stat st;
+
+        if (fstat(fd, &st) != 0) {
+            saved = errno;
+            (void)ws_err_set(err, err_cap, "stat %s: %s", path, ws_strerror(saved, ebuf, sizeof ebuf));
+        } else if (!S_ISREG(st.st_mode)) {
+            saved = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+            (void)ws_err_set(err, err_cap, "read %s: not a regular file", path);
+        }
+        if (saved != 0) {
+            (void)close(fd);
+            errno = saved;
+            return WS_ERR;
+        }
     }
     for (;;) {
         ssize_t n = read(fd, chunk, sizeof chunk);

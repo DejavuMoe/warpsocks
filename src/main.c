@@ -70,6 +70,62 @@ static void print_unknown(const char *cmd) {
     ws_buf_free(&q);
 }
 
+static bool is_help(const char *arg) {
+    return strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0 || strcmp(arg, "help") == 0;
+}
+
+/*
+ * The number of operands a known command takes after its name, or -1 for
+ * an unknown command (reported later, after the configuration).
+ */
+static int command_operands(const char *cmd) {
+    static const char *const none[] = {"run", "healthcheck", "status", "register", "unregister", "diag", "version"};
+    size_t i;
+
+    for (i = 0; i < sizeof none / sizeof none[0]; i++) {
+        if (strcmp(cmd, none[i]) == 0) {
+            return 0;
+        }
+    }
+    return strcmp(cmd, "license") == 0 ? 1 : -1;
+}
+
+/*
+ * Checks the operands of a known command before anything runs. A
+ * destructive command such as unregister must never act on
+ * "unregister --help" or a mistyped flag. Returns -1 when the arguments are
+ * fine; otherwise the exit status (help was printed, or the error was).
+ */
+static int check_operands(const char *cmd, int argc, char **argv) {
+    int want = command_operands(cmd), i;
+
+    if (want < 0) {
+        return -1;
+    }
+    for (i = 2; i < argc; i++) {
+        if (argv[i] != NULL && (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0)) {
+            fputs(WS_USAGE_TEXT, stdout);
+            return WS_EXIT_OK;
+        }
+    }
+    /*
+     * Operand values are never echoed: on "license" they may be a key. A
+     * leading '-' means a mistyped flag, not a key, and is refused before it
+     * can be sent anywhere.
+     */
+    for (i = 2; i < 2 + want && i < argc; i++) {
+        if (argv[i] != NULL && argv[i][0] == '-') {
+            fprintf(stderr, "unknown option for %s\n\n%s", cmd, WS_USAGE_TEXT);
+            return WS_EXIT_CONFIG;
+        }
+    }
+    if (argc - 2 <= want) {
+        return -1; /* license without its key keeps its own message */
+    }
+    fprintf(stderr, "unexpected extra argument(s) for %s\n\n%s", cmd, WS_USAGE_TEXT);
+    return WS_EXIT_CONFIG;
+}
+
 static int run_command(const char *cmd, int argc, char **argv, const ws_config_t *cfg) {
     char err[WS_ERR_MAX];
     int rc;
@@ -117,9 +173,13 @@ int ws_app_main(int argc, char **argv) {
     ws_config_t *cfg;
     int status;
 
-    if (strcmp(cmd, "-h") == 0 || strcmp(cmd, "--help") == 0 || strcmp(cmd, "help") == 0) {
+    if (is_help(cmd)) {
         fputs(WS_USAGE_TEXT, stdout);
         return WS_EXIT_OK;
+    }
+    status = check_operands(cmd, argc, argv);
+    if (status >= 0) {
+        return status;
     }
     if (strcmp(cmd, "version") == 0 || strcmp(cmd, "--version") == 0) {
         fputs(WARPSOCKS_VERSION "\n", stdout);
