@@ -358,6 +358,40 @@ TEST(buf_max_cap_is_enforced) {
     ws_buf_free(&b);
 }
 
+TEST(buf_sticky_oom_contract) {
+    ws_buf_t b;
+
+    /* Overflow leaves content intact and sets the sticky oom flag. */
+    ws_buf_init(&b, 8);
+    CHECK_INT(ws_buf_append_str(&b, "x"), WS_OK);
+    CHECK_INT(ws_buf_append(&b, "12345678", 8), WS_ERR); /* 9 > max_cap */
+    CHECK(b.oom);
+    CHECK_INT(b.len, 1);
+    CHECK_STR(ws_buf_cstr(&b), "x");
+
+    /* Sticky: even a fitting 1-byte append fails and changes nothing. */
+    CHECK_INT(ws_buf_append_char(&b, 'y'), WS_ERR);
+    CHECK(b.oom);
+    CHECK_INT(b.len, 1);
+    CHECK_STR(ws_buf_cstr(&b), "x");
+
+    /* ws_buf_reset empties the buffer and clears oom (ws_util.h). */
+    ws_buf_reset(&b);
+    CHECK(!b.oom);
+    CHECK_INT(b.len, 0);
+    CHECK_INT(ws_buf_append_char(&b, 'y'), WS_OK);
+    CHECK_STR(ws_buf_cstr(&b), "y");
+    ws_buf_free(&b);
+
+    /* Fresh empty buffer: oversized append leaves no partial bytes. */
+    ws_buf_init(&b, 4);
+    CHECK_INT(ws_buf_append(&b, "12345", 5), WS_ERR);
+    CHECK(b.oom);
+    CHECK_INT(b.len, 0);
+    CHECK_STR(ws_buf_cstr(&b), "");
+    ws_buf_free(&b);
+}
+
 TEST(buf_append_is_all_or_nothing) {
     ws_buf_t b;
 
