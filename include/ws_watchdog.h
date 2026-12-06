@@ -44,13 +44,66 @@ typedef enum ws_repair_step {
 /* "check registration", "rotate endpoint", "rebuild", "exit". */
 const char *ws_repair_step_str(ws_repair_step_t s);
 
-/* Watchdog state. Zero-initialize it: the tunnel starts out unhealthy. */
+/*
+ * Lifecycle of the watchdog. The phase is the source of truth; the legacy
+ * flags of ws_monitor_t mirror it and are written only by the transition
+ * function in src/watchdog.c, so these combinations cannot occur:
+ *
+ *   phase          healthy  tolerated  stage
+ *   WARMUP         false    false      0      not healthy yet, no verdict acted on
+ *   HEALTHY        true     false      0
+ *   TOLERATING     true     true       0      one probe failure forgiven
+ *   REPAIRING      false    false      >= 0   unhealthy: repair steps running
+ *   EXHAUSTED      false    false      > 0    the last step handed out was WS_STEP_EXIT
+ *
+ *   WARMUP --unhealthy--> REPAIRING --next_step(EXIT)--> EXHAUSTED
+ *      \--probe ok--> HEALTHY <--probe ok-- (any)
+ *   HEALTHY --probe fails--> TOLERATING --probe fails--> REPAIRING (stage 0)
+ *   HEALTHY --stale handshake--> REPAIRING (stage 0)
+ *
+ * Code that writes the legacy flags directly (older callers, tests) still
+ * works: every entry point first re-derives the phase from them when they
+ * no longer match it, normalizing impossible combinations on the way.
+ */
+typedef enum ws_monitor_phase {
+    WS_MON_WARMUP = 0,
+    WS_MON_HEALTHY,
+    WS_MON_TOLERATING,
+    WS_MON_REPAIRING,
+    WS_MON_EXHAUSTED,
+} ws_monitor_phase_t;
+
+/* Watchdog state. Zero-initialize it: the tunnel starts out in WS_MON_WARMUP (unhealthy). */
 typedef struct ws_monitor {
-    bool healthy;
-    bool tolerated;        /* one probe failure already forgiven */
-    int stage;             /* next repair step while unhealthy */
-    int64_t last_probe_ns; /* wall clock of the last successful probe; 0 = probe at the next check */
+    bool healthy;            /* mirrors phase: HEALTHY or TOLERATING */
+    bool tolerated;          /* mirrors phase: TOLERATING */
+    int stage;               /* next repair step while unhealthy; 0 while healthy */
+    int64_t last_probe_ns;   /* wall clock of the last successful probe; 0 = probe at the next check */
+    ws_monitor_phase_t phase;
+    size_t endpoints;        /* candidate count seen by the last ws_monitor_next_step; 0 = none yet */
 } ws_monitor_t;
+
+/* The phase, re-derived from the legacy flags if they were written directly. WS_MON_WARMUP for NULL. */
+ws_monitor_phase_t ws_monitor_phase(const ws_monitor_t *m);
+/* "warmup", "healthy", "tolerating", "repairing", "exhausted"; "unknown" otherwise. */
+const char *ws_monitor_phase_name(ws_monitor_phase_t phase);
+
+/*
+ * The moment the current configuration was applied, expressed on the wall
+ * clock as it reads NOW: now_wall_ns minus the monotonic time elapsed since
+ * the apply (applied_mono_ns, ws_time_now_ns() recorded together with the
+ * wall time before writing the configuration). Pass the result as
+ * applied_at_ns to ws_monitor_check().
+ *
+ * The wall clock can be stepped (NTP, a host resume, a manual change). With
+ * the raw wall timestamp of the apply, a step back would keep the monitor
+ * waiting for as long as the jump; re-anchoring it at the time the step was
+ * noticed would instead make a valid handshake of the new tunnel look older
+ * than the apply. Deriving it from the monotonic clock gives the grace
+ * period its true length and keeps a handshake made after the apply
+ * "since reconfiguration" whatever the wall clock did in between.
+ */
+int64_t ws_monitor_applied_wall(int64_t now_wall_ns, int64_t applied_mono_ns, int64_t now_mono_ns);
 
 /* Returns 0 when the probe succeeded; otherwise non-zero with the reason in err. */
 typedef int (*ws_probe_fn)(void *ctx, char *err, size_t err_cap);
@@ -62,12 +115,15 @@ typedef int (*ws_probe_fn)(void *ctx, char *err, size_t err_cap);
  *
  *   applied_at_ns      when the current tunnel configuration was written,
  *                      recorded BEFORE writing it (the handshake can
- *                      complete before apply returns)
+ *                      complete before apply returns); from the app,
+ *                      ws_monitor_applied_wall() so that the grace period is
+ *                      measured on the monotonic clock
  *   last_handshake_ns  0 = never
  *
  * Rules, in order:
  *   1. now - applied_at < WS_HANDSHAKE_GRACE_SEC            -> WAIT
  *   2. no handshake, or now - last_handshake >= MAX_AGE     -> UNHEALTHY "no recent handshake"
+ *   2b. last_handshake > now (dated in the future)          -> UNHEALTHY "handshake timestamp is in the future"
  *   3. not healthy and last_handshake < applied_at          -> UNHEALTHY "no handshake since reconfiguration"
  *   4. healthy and now - last_probe < WS_PROBE_INTERVAL_SEC -> HEALTHY (probe not due)
  *   5. probe fails: last_probe = 0; if healthy and not yet tolerated
@@ -78,11 +134,32 @@ typedef int (*ws_probe_fn)(void *ctx, char *err, size_t err_cap);
  * Turning UNHEALTHY resets the stage to 0 if the tunnel was healthy, and
  * clears healthy and tolerated. The probe is called only in steps 5/6.
  * reason receives the text for TOLERATE/UNHEALTHY and "" otherwise.
+ *
+ * Clock guards: now < applied_at is a WAIT (ws_monitor_applied_wall() never
+ * produces it); a handshake dated after now is never evidence of
+ * freshness (2b); a last successful
+ * probe "in the future" (the clock went back) makes the probe due at once
+ * instead of trusting it for the length of the jump.
  */
 ws_verdict_t ws_monitor_check(ws_monitor_t *m, int64_t now_ns, int64_t applied_at_ns, int64_t last_handshake_ns,
                               ws_probe_fn probe, void *probe_ctx, char *reason, size_t reason_cap);
 
-/* The repair step to run now, ws_plan_step(m->stage, endpoints); advances the stage. */
+/*
+ * The repair step to run now, ws_plan_step(m->stage, endpoints); advances
+ * the stage and enters REPAIRING, or EXHAUSTED once the step is
+ * WS_STEP_EXIT. Called while HEALTHY/TOLERATING it first turns unhealthy
+ * with the stage reset (a healthy monitor never carries a stage).
+ *
+ * When the candidate count shrank since the previous call (a refresh
+ * changed the registration mid-repair) and the stage would now skip past
+ * the rebuild, the stage is clamped to the rebuild step: fewer endpoints
+ * must not turn into an exit without the rebuild ever being tried.
+ *
+ * Zero candidates, whether from the first call or after shrinking to zero,
+ * follow the sequence check registration -> rebuild -> exit: there is
+ * nothing to rotate to, but the rebuild (which fetches the configuration
+ * again) is always tried once before giving up.
+ */
 ws_repair_step_t ws_monitor_next_step(ws_monitor_t *m, size_t endpoints);
 
 /*
@@ -90,8 +167,8 @@ ws_repair_step_t ws_monitor_next_step(ws_monitor_t *m, size_t endpoints);
  *
  *   0        check registration
  *   1..n-1   rotate endpoint
- *   n        rebuild
- *   n+1..    exit
+ *   n        rebuild (n == 0: stage 1)
+ *   n+1..    exit    (n == 0: stage 2..)
  */
 ws_repair_step_t ws_plan_step(int stage, size_t n);
 

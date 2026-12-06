@@ -372,7 +372,7 @@ static void apply_license(ws_id_manager_t *m, ws_identity_t *id, const char *fai
 
 int ws_id_manager_ensure(ws_id_manager_t *m, ws_identity_t *out, ws_cf_api_err_t *ae, char *err, size_t cap)
 {
-    if (ae) *ae = (ws_cf_api_err_t){0};
+    ws_cf_api_err_clear(ae);
     int rc = ws_id_store_load(&m->store, out, err, cap);
     if (rc < 0) return rc;
     if (rc == 1) {
@@ -435,7 +435,7 @@ int ws_id_manager_refresh(ws_id_manager_t *m, ws_identity_t *id, bool *changed, 
             rc = ws_err_prefix(err, cap, "registration was revoked and cannot be renewed without a service token");
         } else {
             ws_log(WS_LOG_WARN, "registration revoked or deleted, registering again", NULL);
-            if (ae) *ae = (ws_cf_api_err_t){0};
+            ws_cf_api_err_clear(ae);
             ws_identity_t next;
             rc = register_device(m, &next, ae, err, cap);
             if (!rc) {
@@ -481,7 +481,7 @@ int ws_id_manager_refresh(ws_id_manager_t *m, ws_identity_t *id, bool *changed, 
 int ws_id_manager_set_license(ws_id_manager_t *m, ws_identity_t *id, const char *license, ws_cf_api_err_t *ae,
                               char *err, size_t cap)
 {
-    if (ae) *ae = (ws_cf_api_err_t){0};
+    ws_cf_api_err_clear(ae);
     if (m->cfg->mode != WS_MODE_CONSUMER)
         return ws_err_set(err, cap, "licenses only apply to consumer WARP");
     char value[WS_CF_LICENSE_MAX];
@@ -510,7 +510,7 @@ int ws_id_manager_delete_reg(ws_id_manager_t *m, const ws_identity_t *id, ws_cf_
         ws_cfapi_delete_consumer(&m->api, id->device_id, id->token, &local, err, cap);
     if (rc < 0 && ws_cf_is_unauthorized(&local)) {
         rc = 0;
-        local = (ws_cf_api_err_t){0};
+        ws_cf_api_err_clear(&local);
         if (err && cap) err[0] = '\0';
     }
     if (ae) *ae = local;

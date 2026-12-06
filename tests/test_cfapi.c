@@ -138,6 +138,63 @@ TEST(api_error)
     CHECK_STR(msg, "cloudflare api: HTTP 429: Too Many Requests");
 }
 
+static void stale_api_err(ws_cf_api_err_t *ae)
+{
+    ws_cf_api_err_parse(401, DENIED, strlen(DENIED), ae);
+}
+
+static bool api_err_is_clear(const ws_cf_api_err_t *ae)
+{
+    return !ae->is_api_err && !ae->http_status && !ae->code && !ae->message[0] && !ae->body[0] &&
+           !ws_cf_is_unauthorized(ae) && !ws_cf_is_rate_limited(ae);
+}
+
+TEST(api_error_clear)
+{
+    ws_cf_api_err_t ae;
+    stale_api_err(&ae);
+    CHECK(ws_cf_is_unauthorized(&ae));
+    ws_cf_api_err_clear(&ae);
+    CHECK(api_err_is_clear(&ae));
+    ws_cf_api_err_clear(NULL); /* NULL-safe */
+}
+
+TEST(api_entry_points_clear_stale_api_error_on_local_failure)
+{
+    /* Every call fails before any network I/O (bad base URL), so nothing may survive from the stale answer. */
+    ws_cfapi_client_t c;
+    ws_cfapi_client_init(&c);
+    (void)snprintf(c.zt_base_url, sizeof(c.zt_base_url), "http://not-https.invalid");
+    (void)snprintf(c.consumer_base_url, sizeof(c.consumer_base_url), "http://not-https.invalid/");
+    const ws_cf_zt_reg_req_t req = {.type = "linux", .key = "pub"};
+    ws_cf_device_t d;
+    ws_cf_account_t account = {0};
+    ws_cf_api_err_t ae;
+    char err[WS_ERR_MAX];
+
+    stale_api_err(&ae);
+    CHECK(ws_cfapi_register_zt(&c, JWT, &req, &d, &ae, err, sizeof(err)) < 0);
+    CHECK(api_err_is_clear(&ae));
+    stale_api_err(&ae);
+    CHECK(ws_cfapi_register_consumer(&c, "pub", &d, &ae, err, sizeof(err)) < 0);
+    CHECK(api_err_is_clear(&ae));
+    stale_api_err(&ae);
+    CHECK(ws_cfapi_get_consumer(&c, "id", "tok", &d, &ae, err, sizeof(err)) < 0);
+    CHECK(api_err_is_clear(&ae));
+    stale_api_err(&ae);
+    CHECK(ws_cfapi_set_license(&c, "id", "tok", "lic", &account, &ae, err, sizeof(err)) < 0);
+    CHECK(api_err_is_clear(&ae));
+    stale_api_err(&ae);
+    CHECK(ws_cfapi_delete_consumer(&c, "id", "tok", &ae, err, sizeof(err)) < 0);
+    CHECK(api_err_is_clear(&ae));
+    stale_api_err(&ae);
+    CHECK(ws_cfapi_get_zt(&c, "acct", "id", "tok", &d, &ae, err, sizeof(err)) < 0);
+    CHECK(api_err_is_clear(&ae));
+    stale_api_err(&ae);
+    CHECK(ws_cfapi_delete_zt(&c, "acct", "id", "tok", &ae, err, sizeof(err)) < 0);
+    CHECK(api_err_is_clear(&ae));
+}
+
 TEST(token_from_warp_url)
 {
     ws_buf_t out;
@@ -441,6 +498,49 @@ static void handle(test_cf_server_t *server, SSL *ssl, const char *req, const ch
         tls_send(ssl, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcdefghijkl");
     } else if (!strncmp(req, "GET /http/short ", strlen("GET /http/short "))) {
         tls_send(ssl, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc");
+    } else if (!strncmp(req, "GET /http/length ", strlen("GET /http/length "))) {
+        tls_send(ssl, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxyzTRAILING");
+    } else if (!strncmp(req, "GET /http/empty ", strlen("GET /http/empty "))) {
+        tls_send(ssl, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nignored");
+    } else if (!strncmp(req, "GET /http/cl-te ", strlen("GET /http/cl-te "))) {
+        tls_send(ssl, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "3\r\nabc\r\n0\r\n\r\n");
+    } else if (!strncmp(req, "GET /http/te-cl ", strlen("GET /http/te-cl "))) {
+        tls_send(ssl, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\ncontent-length: 3\r\n\r\n"
+                 "3\r\nabc\r\n0\r\n\r\n");
+    } else if (!strncmp(req, "GET /http/redirect-cl-te ", strlen("GET /http/redirect-cl-te "))) {
+        tls_send(ssl, "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    } else if (!strncmp(req, "GET /http/cl-mismatch ", strlen("GET /http/cl-mismatch "))) {
+        tls_send(ssl, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd");
+    } else if (!strncmp(req, "GET /http/cl-repeat ", strlen("GET /http/cl-repeat "))) {
+        tls_send(ssl, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc");
+    } else if (!strncmp(req, "GET /http/te-gzip ", strlen("GET /http/te-gzip "))) {
+        tls_send(ssl, "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n");
+    } else if (!strncmp(req, "HEAD /http/head ", strlen("HEAD /http/head "))) {
+        /* a HEAD answer names the length of the body it does not carry */
+        tls_send(ssl, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n");
+    } else if (!strncmp(req, "GET /http/204 ", strlen("GET /http/204 "))) {
+        tls_send(ssl, "HTTP/1.1 204 No Content\r\n\r\nignored");
+    } else if (!strncmp(req, "GET /http/304 ", strlen("GET /http/304 "))) {
+        tls_send(ssl, "HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\nignored");
+    } else if (!strncmp(req, "GET /http/1xx-final ", strlen("GET /http/1xx-final "))) {
+        /* an interim answer is followed by the real head, whose framing decides */
+        tls_send(ssl, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokTRAILING");
+    } else if (!strncmp(req, "GET /http/1xx-chunked ", strlen("GET /http/1xx-chunked "))) {
+        tls_send(ssl, "HTTP/1.1 102 Processing\r\nContent-Length: 99\r\n\r\n"
+                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n");
+    } else if (!strncmp(req, "GET /http/cl-huge ", strlen("GET /http/cl-huge "))) {
+        tls_send(ssl, "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999\r\n\r\nabc");
+    } else if (!strncmp(req, "GET /http/cl-signed ", strlen("GET /http/cl-signed "))) {
+        tls_send(ssl, "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\nabc");
+    } else if (!strncmp(req, "GET /http/chunk-hex-huge ", strlen("GET /http/chunk-hex-huge "))) {
+        tls_send(ssl, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFFFFFFFFFF\r\nabc\r\n");
+    } else if (!strncmp(req, "GET /http/chunk-te-twice ", strlen("GET /http/chunk-te-twice "))) {
+        tls_send(ssl, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "0\r\n\r\n");
+    } else if (!strncmp(req, "GET /http/te-case ", strlen("GET /http/te-case "))) {
+        tls_send(ssl, "HTTP/1.1 200 OK\r\ntransfer-encoding: ChUnKeD\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
     } else {
         unsigned n;
         char method[8], auth[64];
@@ -674,6 +774,129 @@ TEST(http_body_framing_and_tls_verification)
     CHECK(ws_cfapi_fetch_access_jwt(&c, "team", ACCESS_CLIENT, "secret", &jwt, err, sizeof(err)) == 0);
     CHECK_STR(ws_buf_cstr(&jwt), JWT);
     ws_buf_free_zero(&jwt);
+    ws_test_cf_server_stop(server);
+}
+
+/* One request against the loopback server; the body lands in body (cap bytes, NUL-terminated). */
+static int http_call(const ws_cfapi_client_t *c, uint16_t port, const char *method, const char *path,
+                     size_t max_body, char *body, size_t body_cap, char *err, size_t err_cap)
+{
+    int fd;
+    body[0] = '\0';
+    int64_t deadline = ws_deadline_after_ms(c->timeout_ms);
+    int rc = ws_tcp_dial("127.0.0.1", port, deadline, NULL, &fd, err, err_cap);
+    if (rc < 0) return rc;
+    ws_tls_conn_t *conn;
+    ws_tls_opts_t opts = {.server_name = "127.0.0.1", .ca_file = c->ca_file};
+    rc = ws_tls_connect_fd(fd, &opts, deadline, NULL, &conn, err, err_cap);
+    if (rc < 0) {
+        (void)close(fd);
+        return rc;
+    }
+    ws_http_req_t req = {.method = method, .host = "127.0.0.1", .path = path, .max_body = max_body};
+    ws_http_resp_t resp;
+    rc = ws_http_roundtrip(conn, &req, deadline, NULL, &resp, err, err_cap);
+    (void)snprintf(body, body_cap, "%s", ws_buf_cstr(&resp.body));
+    ws_http_resp_free(&resp);
+    ws_tls_close(conn);
+    return rc;
+}
+
+static int http_get(const ws_cfapi_client_t *c, uint16_t port, const char *path, size_t max_body,
+                    char *body, size_t body_cap, char *err, size_t err_cap)
+{
+    return http_call(c, port, "GET", path, max_body, body, body_cap, err, err_cap);
+}
+
+TEST(http_framing_modes_and_cl_te_smuggling_rejection)
+{
+    ws_cfapi_client_t c;
+    test_cf_server_t *server = ws_test_cf_server_start(&c);
+    REQUIRE(server);
+    uint16_t port;
+    const char *port_text = strrchr(c.zt_base_url, ':') + 1;
+    if (ws_parse_u16(port_text, strlen(port_text), &port) < 0) {
+        CHECK(false);
+        ws_test_cf_server_stop(server);
+        return;
+    }
+    const struct { const char *path, *body, *err; int rc; } cases[] = {
+        /* WS_HTTP_BODY_LENGTH: exactly Content-Length bytes, the rest is never read */
+        {"/http/length", "xyz", NULL, 0},
+        {"/http/empty", "", NULL, 0},
+        {"/http/cl-repeat", "abc", NULL, 0},
+        {"/http/short", "abc", "truncated body", WS_ERR},
+        {"/http/cl-mismatch", "", "invalid Content-Length", WS_ERR},
+        /* WS_HTTP_BODY_CHUNKED */
+        {"/http/chunked", "abcdefghijk", NULL, 0},
+        {"/http/invalid", "", "invalid chunk size", WS_ERR},
+        {"/http/te-gzip", "", "unsupported Transfer-Encoding", WS_ERR},
+        /* WS_HTTP_BODY_EOF: to close_notify */
+        {"/http/eof", "abcdefghijkl", NULL, 0},
+        /* RFC 7230 3.3.3: both headers is a framing error, in either order */
+        {"/http/cl-te", "", "both Content-Length and Transfer-Encoding", WS_ERR},
+        {"/http/te-cl", "", "both Content-Length and Transfer-Encoding", WS_ERR},
+        {"/http/redirect-cl-te", "", "both Content-Length and Transfer-Encoding", WS_ERR},
+    };
+    char err[WS_ERR_MAX], body[64];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        err[0] = '\0';
+        int rc = http_get(&c, port, cases[i].path, 32, body, sizeof(body), err, sizeof(err));
+        if (rc != cases[i].rc)
+            ws_test_failf(__FILE__, __LINE__, "%s: rc %d, want %d (%s)", cases[i].path, rc, cases[i].rc, err);
+        if (strcmp(body, cases[i].body))
+            ws_test_failf(__FILE__, __LINE__, "%s: body \"%s\", want \"%s\"", cases[i].path, body,
+                          cases[i].body);
+        if (cases[i].err && !strstr(err, cases[i].err))
+            ws_test_failf(__FILE__, __LINE__, "%s: error \"%s\", want \"%s\"", cases[i].path, err,
+                          cases[i].err);
+    }
+    ws_test_cf_server_stop(server);
+}
+
+/*
+ * RFC 9112 6.3: HEAD, 204 and 304 answers never have a body whatever their
+ * headers say; an interim 1xx is followed by another head, and only the final
+ * one frames the body. Lengths that do not fit are framing errors, not wraps.
+ */
+TEST(http_bodyless_responses_interim_heads_and_oversized_lengths)
+{
+    ws_cfapi_client_t c;
+    test_cf_server_t *server = ws_test_cf_server_start(&c);
+    REQUIRE(server);
+    uint16_t port;
+    const char *port_text = strrchr(c.zt_base_url, ':') + 1;
+    if (ws_parse_u16(port_text, strlen(port_text), &port) < 0) {
+        CHECK(false);
+        ws_test_cf_server_stop(server);
+        return;
+    }
+    const struct { const char *method, *path, *body, *err; int rc; } cases[] = {
+        {"HEAD", "/http/head", "", NULL, 0},               /* Content-Length 10, no body bytes follow */
+        {"GET", "/http/204", "", NULL, 0},                 /* bytes after the head are not a body */
+        {"GET", "/http/304", "", NULL, 0},                 /* a 304 may name the length it does not send */
+        {"GET", "/http/1xx-final", "ok", NULL, 0},         /* 100 Continue, then the 200 with Content-Length */
+        {"GET", "/http/1xx-chunked", "ok", NULL, 0},       /* the interim head's framing headers are ignored */
+        {"GET", "/http/cl-huge", "", "invalid Content-Length", WS_ERR},
+        {"GET", "/http/cl-signed", "", "invalid Content-Length", WS_ERR},
+        {"GET", "/http/chunk-hex-huge", "", "invalid chunk size", WS_ERR},
+        {"GET", "/http/chunk-te-twice", "", "unsupported Transfer-Encoding", WS_ERR},
+        {"GET", "/http/te-case", "abc", NULL, 0},          /* "chunked" is case-insensitive */
+    };
+    char err[WS_ERR_MAX], body[64];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        err[0] = '\0';
+        int rc = http_call(&c, port, cases[i].method, cases[i].path, 32, body, sizeof(body), err, sizeof(err));
+        if (rc != cases[i].rc)
+            ws_test_failf(__FILE__, __LINE__, "%s %s: rc %d, want %d (%s)", cases[i].method, cases[i].path, rc,
+                          cases[i].rc, err);
+        if (strcmp(body, cases[i].body))
+            ws_test_failf(__FILE__, __LINE__, "%s: body \"%s\", want \"%s\"", cases[i].path, body,
+                          cases[i].body);
+        if (cases[i].err && !strstr(err, cases[i].err))
+            ws_test_failf(__FILE__, __LINE__, "%s: error \"%s\", want \"%s\"", cases[i].path, err,
+                          cases[i].err);
+    }
     ws_test_cf_server_stop(server);
 }
 

@@ -18,6 +18,12 @@ static void truncate_text(char *out, const char *s, size_t len)
     memcpy(out + n, len > 200 ? "..." : "", len > 200 ? 4 : 1);
 }
 
+void ws_cf_api_err_clear(ws_cf_api_err_t *err)
+{
+    if (!err) return;
+    ws_zeroize(err, sizeof(*err)); /* all-zero is the cleared state: !is_api_err */
+}
+
 void ws_cf_api_err_parse(int status, const char *body, size_t len, ws_cf_api_err_t *out)
 {
     *out = (ws_cf_api_err_t){.is_api_err = true, .http_status = status};
@@ -185,7 +191,7 @@ ws_json_t *ws_cf_config_to_json(const ws_cf_config_t *c)
 int ws_cf_decode_device(const char *body, size_t len, ws_cf_device_t *out,
                         ws_cf_api_err_t *api_err, char *err, size_t cap)
 {
-    if (api_err) *api_err = (ws_cf_api_err_t){0};
+    ws_cf_api_err_clear(api_err);
     *out = (ws_cf_device_t){0};
     ws_json_t *root;
     if (ws_json_parse(body, len, &root, err, cap) < 0)

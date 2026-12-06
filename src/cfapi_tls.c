@@ -355,10 +355,21 @@ static bool clean_field(const char *s, bool allow_space)
     return true;
 }
 
+/*
+ * How the response body is delimited (RFC 7230 section 3.3.3). Exactly one
+ * mode applies to a response: a head carrying both Content-Length and
+ * Transfer-Encoding is rejected by read_head(), because a proxy and this
+ * client could disagree on where the body ends (request smuggling).
+ */
+typedef enum ws_http_body_mode {
+    WS_HTTP_BODY_EOF = 0, /* neither header: the body runs to close_notify */
+    WS_HTTP_BODY_LENGTH,  /* Content-Length: exactly length bytes */
+    WS_HTTP_BODY_CHUNKED, /* Transfer-Encoding: chunked */
+} ws_http_body_mode_t;
+
 typedef struct http_framing {
-    bool has_length;
-    bool chunked;
-    size_t length;
+    ws_http_body_mode_t mode;
+    size_t length; /* meaningful only in WS_HTTP_BODY_LENGTH */
 } http_framing_t;
 
 static int read_head(http_reader_t *r, ws_buf_t *line, size_t *budget, ws_http_resp_t *resp,
@@ -372,9 +383,11 @@ static int read_head(http_reader_t *r, ws_buf_t *line, size_t *budget, ws_http_r
         (s[12] && s[12] != ' ') || !parse_size(s + 9, 3, 10, &status) || status < 100 || status > 599)
         return bad_response(r, "invalid status line");
     resp->status = (int)status;
-    *frame = (http_framing_t){0};
+    *frame = (http_framing_t){.mode = WS_HTTP_BODY_EOF};
     clear_location(resp);
 
+    bool has_length = false, chunked = false;
+    size_t length = 0;
     while ((rc = read_line(r, line, budget)) == 0 && line->len) {
         char *value = strchr(line->data, ':');
         if (!value) return bad_response(r, "invalid header");
@@ -389,18 +402,22 @@ static int read_head(http_reader_t *r, ws_buf_t *line, size_t *budget, ws_http_r
             if (!resp->location) return bad_response(r, "out of memory");
         } else if (!strcasecmp(line->data, "Content-Length")) {
             size_t n;
-            if (!parse_size(value, (size_t)(end - value), 10, &n) ||
-                (frame->has_length && frame->length != n))
+            if (!parse_size(value, (size_t)(end - value), 10, &n) || (has_length && length != n))
                 return bad_response(r, "invalid Content-Length");
-            frame->has_length = true;
-            frame->length = n;
+            has_length = true;
+            length = n;
         } else if (!strcasecmp(line->data, "Transfer-Encoding")) {
-            if (frame->chunked || strcasecmp(value, "chunked"))
+            if (chunked || strcasecmp(value, "chunked"))
                 return bad_response(r, "unsupported Transfer-Encoding");
-            frame->chunked = true;
+            chunked = true;
         }
     }
-    return rc;
+    if (rc < 0) return rc;
+    if (has_length && chunked)
+        return bad_response(r, "both Content-Length and Transfer-Encoding");
+    if (chunked) *frame = (http_framing_t){.mode = WS_HTTP_BODY_CHUNKED};
+    else if (has_length) *frame = (http_framing_t){.mode = WS_HTTP_BODY_LENGTH, .length = length};
+    return 0;
 }
 
 /*
@@ -492,7 +509,7 @@ int ws_http_roundtrip(ws_tls_conn_t *conn, const ws_http_req_t *req, int64_t dea
     }
     if (!rc) {
         http_reader_t reader = {.conn = conn, .deadline = deadline, .stop = stop, .err = err, .err_cap = cap};
-        http_framing_t frame = {0};
+        http_framing_t frame = {.mode = WS_HTTP_BODY_EOF};
         size_t budget = HTTP_HEAD_LIMIT;
         do {
             rc = read_head(&reader, &line, &budget, resp, &frame);
@@ -505,8 +522,17 @@ int ws_http_roundtrip(ws_tls_conn_t *conn, const ws_http_req_t *req, int64_t dea
         bool redirect = resp->status >= 300 && resp->status < 400 && resp->location;
         if (!rc && !redirect && resp->status >= 200 && resp->status != 204 && resp->status != 304 &&
             strcmp(req->method, "HEAD")) {
-            rc = frame.chunked ? read_chunked(&reader, &line, &resp->body, limit) :
-                read_body(&reader, &resp->body, limit, !frame.has_length, frame.length);
+            switch (frame.mode) {
+            case WS_HTTP_BODY_CHUNKED:
+                rc = read_chunked(&reader, &line, &resp->body, limit);
+                break;
+            case WS_HTTP_BODY_LENGTH:
+                rc = read_body(&reader, &resp->body, limit, false, frame.length);
+                break;
+            case WS_HTTP_BODY_EOF:
+                rc = read_body(&reader, &resp->body, limit, true, 0);
+                break;
+            } /* no default: -Wswitch flags a mode added without a reader */
             if (rc > 0) rc = 0;
         }
         ws_zeroize(reader.data, sizeof(reader.data));

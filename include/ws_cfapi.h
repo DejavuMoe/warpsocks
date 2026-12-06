@@ -159,6 +159,12 @@ typedef struct ws_cf_api_err {
 
 /* ---------------------------------------------------------- pure helpers */
 
+/*
+ * Resets *err to "no API error" (wiping any copied response text). NULL-safe.
+ * Every API entry point calls it first, so a failure that never reached the
+ * server cannot be mistaken for the previous call's answer.
+ */
+void ws_cf_api_err_clear(ws_cf_api_err_t *err);
 /* Go: newAPIError. Builds *out from a status code and response body. */
 void ws_cf_api_err_parse(int http_status, const char *body, size_t body_len, ws_cf_api_err_t *out);
 /*

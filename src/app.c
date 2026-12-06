@@ -10,22 +10,32 @@
  *   tears the tunnel down. Each worker owns its result slot; the order in
  *   which they finish is recorded under a mutex. No busy waiting anywhere.
  *
+ *   run_workers() walks an explicit run_state_t:
+ *
+ *     RUN_IDLE -> RUN_STARTING -> RUN_RUNNING -> RUN_STOPPING -> RUN_JOINED
+ *                      \------ a thread fails to start ----/
+ *
+ *   and the wait ends in one of three ws_wait_result_t outcomes: an
+ *   external stop (exit 0), a worker that ended (its result), or a failed
+ *   wait (an error - never mistaken for a clean stop).
+ *
  *   The order of that shutdown is a security property: ws_net_teardown()
  *   removes the fail-closed routing rule that keeps the SOCKS server's uid
  *   out of the main table, so it runs only after the hev supervisor thread
  *   has been joined - the supervisor returns only once hev-socks5-server
- *   has been terminated and reaped. A rebuild (ws_net_apply while hev runs)
- *   never removes that rule.
+ *   has been terminated and reaped. If it cannot confirm that
+ *   (ws_hev_supervisor_t.child_unreaped), the guard is kept
+ *   (ws_net_teardown_keep_guard) and the run fails. A rebuild
+ *   (ws_net_apply while hev runs) never removes that rule.
  *
  *   The large structures live on the heap: musl gives new threads only a
  *   128 KiB stack, so the workers get an explicit stack size too.
  */
 #include "ws_app.h"
+#include "ws_app_util.h"
 
 #include <errno.h>
-#include <poll.h>
 #include <pthread.h>
-#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,98 +56,6 @@
 
 #define HEV_THREAD_STACK ((size_t)512 << 10)
 #define WATCH_THREAD_STACK ((size_t)1 << 20) /* the refresh runs TLS and JSON on it */
-#define TIMER_THREAD_STACK ((size_t)256 << 10)
-
-/* ------------------------------------------------------------ timeout token */
-
-/*
- * A stop token that fires when its parent fires or after timeout_ms
- * (Go: context.WithTimeout). A small thread waits for either.
- */
-typedef struct timeout_ctx {
-    ws_stop_t stop; /* the derived token */
-    ws_stop_t done; /* ends the timer thread early */
-    const ws_stop_t *parent;
-    int64_t deadline_ns;
-    atomic_int timed_out;
-    pthread_t thread;
-    bool started;
-} timeout_ctx_t;
-
-static void *timeout_main(void *arg) {
-    timeout_ctx_t *t = arg;
-    int rc = ws_io_wait(t->done.rfd, POLLIN, t->deadline_ns, t->parent);
-
-    if (rc == WS_ERR_TIMEOUT) {
-        atomic_store(&t->timed_out, 1);
-        ws_stop_trigger(&t->stop);
-    } else if (rc != WS_OK || ws_stop_is_set(t->parent)) {
-        ws_stop_trigger(&t->stop);
-    }
-    return NULL;
-}
-
-static int timeout_start(timeout_ctx_t *t, const ws_stop_t *parent, int64_t timeout_ms, char *err, size_t err_cap) {
-    pthread_attr_t attr;
-    char ebuf[128];
-    int rc;
-
-    memset(t, 0, sizeof *t);
-    t->stop.rfd = t->stop.wfd = t->done.rfd = t->done.wfd = -1;
-    t->parent = parent;
-    t->deadline_ns = ws_deadline_after_ms(timeout_ms);
-    if (ws_stop_init(&t->stop) != 0 || ws_stop_init(&t->done) != 0) {
-        rc = errno;
-        ws_stop_close(&t->stop);
-        ws_stop_close(&t->done);
-        return ws_err_set(err, err_cap, "create stop token: %s", ws_strerror(rc, ebuf, sizeof ebuf));
-    }
-    rc = pthread_attr_init(&attr);
-    if (rc == 0) {
-        (void)pthread_attr_setstacksize(&attr, TIMER_THREAD_STACK);
-        rc = pthread_create(&t->thread, &attr, timeout_main, t);
-        (void)pthread_attr_destroy(&attr);
-    }
-    if (rc != 0) {
-        ws_stop_close(&t->stop);
-        ws_stop_close(&t->done);
-        return ws_err_set(err, err_cap, "start timer thread: %s", ws_strerror(rc, ebuf, sizeof ebuf));
-    }
-    t->started = true;
-    return WS_OK;
-}
-
-/* Stops the timer. Returns whether the deadline had passed. */
-static bool timeout_end(timeout_ctx_t *t) {
-    bool timed_out;
-
-    if (!t->started) {
-        return false;
-    }
-    ws_stop_trigger(&t->done);
-    (void)pthread_join(t->thread, NULL);
-    timed_out = atomic_load(&t->timed_out) != 0;
-    ws_stop_close(&t->stop);
-    ws_stop_close(&t->done);
-    t->started = false;
-    return timed_out;
-}
-
-/* Turns a failure caused by the timer into a deadline error (Go: context.DeadlineExceeded). */
-static int timeout_result(int rc, bool timed_out, char *err, size_t err_cap) {
-    if (rc == WS_OK || !timed_out) {
-        return rc;
-    }
-    if (err != NULL && err_cap > 0 && err[0] != '\0') {
-        char old[WS_ERR_MAX];
-
-        (void)ws_str_copy(old, sizeof old, err);
-        (void)ws_err_set(err, err_cap, "%s: context deadline exceeded", old);
-    } else {
-        (void)ws_err_set(err, err_cap, "context deadline exceeded");
-    }
-    return WS_ERR_TIMEOUT;
-}
 
 /* ---------------------------------------------------------------- app state */
 
@@ -149,7 +67,9 @@ typedef struct app {
     ws_endpoint_t endpoints[WS_MAX_ENDPOINTS];
     size_t ep_count;
     size_t ep_index;
-    int64_t applied_at_ns; /* wall clock */
+    int64_t applied_at_ns;   /* wall clock when the configuration was written (for diagnostics) */
+    int64_t applied_mono_ns; /* ws_time_now_ns() at the same moment: the grace period runs on it */
+    bool clock_back_logged;  /* the "wall clock moved backwards" warning was given for this apply */
     const ws_stop_t *stop; /* inner token while the workers run */
 } app_t;
 
@@ -172,7 +92,7 @@ static int ensure_identity(app_t *a, const ws_stop_t *stop, char *err, size_t er
         char e[WS_ERR_MAX], in[32];
         int rc;
 
-        memset(&api_err, 0, sizeof api_err);
+        ws_cf_api_err_clear(&api_err);
         e[0] = '\0';
         rc = ws_id_manager_ensure(&a->mgr, &a->id, &api_err, e, sizeof e);
         if (rc == WS_OK) {
@@ -186,9 +106,13 @@ static int ensure_identity(app_t *a, const ws_stop_t *stop, char *err, size_t er
         }
         (void)ws_duration_format_sec(backoff, in, sizeof in);
         ws_error("registration failed, retrying", "err=%s in=%s", e, in);
-        if (ws_stop_wait(stop, backoff * 1000) != WS_OK) {
+        rc = ws_stop_wait(stop, backoff * 1000);
+        if (rc == WS_ERR_STOPPED) {
             (void)ws_err_set(err, err_cap, "context canceled");
             return WS_ERR_STOPPED;
+        }
+        if (rc != WS_OK) {
+            return ws_err_set(err, err_cap, "wait for registration retry: failed"); /* not a clean stop */
         }
         backoff = backoff * 2 > BACKOFF_MAX_SEC ? BACKOFF_MAX_SEC : backoff * 2;
     }
@@ -281,11 +205,14 @@ static int app_apply(app_t *a, const ws_net_params_t *p, char *err, size_t err_c
     char ep[WS_ENDPOINT_STR_MAX], v4[WS_IP_STR_MAX], v6[WS_IP_STR_MAX];
     /* Record the time before configuring: the handshake can complete before apply returns. */
     int64_t start = ws_wall_now_ns();
+    int64_t start_mono = ws_time_now_ns();
 
     if (ws_net_apply(a->net, p, err, err_cap) != 0) {
         return WS_ERR;
     }
     a->applied_at_ns = start;
+    a->applied_mono_ns = start_mono;
+    a->clock_back_logged = false;
     fmt_endpoint(&p->endpoint, ep);
     fmt_ip(&p->addr_v4, v4);
     fmt_ip(&p->addr_v6, v6);
@@ -314,85 +241,124 @@ static int app_reapply(app_t *a, char *err, size_t err_cap) {
  * Go: refresh - fetches the registration (re-registering if it was
  * deleted) and rebuilds the tunnel when the config changed or rebuild is set.
  */
-static int app_refresh(app_t *a, bool rebuild, char *err, size_t err_cap) {
-    timeout_ctx_t *t;
+static int app_refresh(app_t *a, bool rebuild, bool *applied, char *err, size_t err_cap) {
+    ws_timeout_t *t;
+    ws_timeout_outcome_t outcome;
     ws_cf_api_err_t api_err;
     const ws_stop_t *saved = a->mgr.api.stop;
-    bool changed = false, timed_out;
+    bool changed = false, reapply;
     int rc;
 
+    *applied = false;
     t = calloc(1, sizeof *t);
     if (t == NULL) {
         return ws_err_set(err, err_cap, "out of memory");
     }
-    if (timeout_start(t, a->stop, (int64_t)WS_REFRESH_TIMEOUT_SEC * 1000, err, err_cap) != 0) {
+    if (ws_timeout_start(t, a->stop, (int64_t)WS_REFRESH_TIMEOUT_SEC * 1000, err, err_cap) != 0) {
         free(t);
         return WS_ERR;
     }
-    memset(&api_err, 0, sizeof api_err);
+    ws_cf_api_err_clear(&api_err);
     a->mgr.api.stop = &t->stop;
     rc = ws_id_manager_refresh(&a->mgr, &a->id, &changed, &api_err, err, err_cap);
     a->mgr.api.stop = saved;
-    timed_out = timeout_end(t);
+    outcome = ws_timeout_end(t);
     free(t);
-    rc = timeout_result(rc, timed_out, err, err_cap);
+    ws_cf_api_err_clear(&api_err);
+    rc = ws_timeout_result(rc, outcome, err, err_cap);
     if (rc != WS_OK) {
-        if (rebuild) {
-            return app_reapply(a, err, err_cap);
+        reapply = rebuild;
+    } else {
+        if (changed) {
+            ws_info("registration config changed, reconfiguring tunnel", NULL);
+            a->ep_index = 0;
         }
+        reapply = changed || rebuild;
+    }
+    if (!reapply) {
         return rc;
     }
-    if (changed) {
-        ws_info("registration config changed, reconfiguring tunnel", NULL);
-        a->ep_index = 0;
-    }
-    if (changed || rebuild) {
-        return app_reapply(a, err, err_cap);
-    }
-    return WS_OK;
+    rc = app_reapply(a, err, err_cap);
+    *applied = rc == WS_OK;
+    return rc;
 }
 
-/* Go: repair - runs one recovery step. A failure is fatal. */
-static int app_repair(app_t *a, ws_repair_step_t s, char *err, size_t err_cap) {
+/*
+ * What one repair step did to the tunnel. This replaces comparing
+ * applied_at_ns before and after the step, which could not tell "nothing
+ * was applied" from "applied within the same clock tick".
+ */
+typedef enum repair_outcome {
+    REPAIR_NOOP = 0, /* the tunnel configuration was left as it was */
+    REPAIR_APPLIED,  /* a new configuration (endpoint or full rebuild) is in place */
+    REPAIR_FAILED,   /* fatal: the watchdog ends with the error in err */
+} repair_outcome_t;
+
+/*
+ * After a refresh that did not apply: is the net manager still READY? When it
+ * is not, an apply failed after it had touched the tunnel (the tunnel is torn
+ * down, only the guard remains): there is no tunnel left to rotate or
+ * re-check, so the failure is fatal and keeps its text. A refresh that failed
+ * or planned nothing before the tunnel was touched leaves it READY: a no-op.
+ */
+static repair_outcome_t refresh_outcome(const app_t *a, bool applied, const char *e, char *err, size_t err_cap) {
+    if (applied) {
+        return REPAIR_APPLIED;
+    }
+    if (ws_net_phase(a->net) != WS_NET_READY) {
+        (void)ws_err_set(err, err_cap, "tunnel reconfiguration failed: %s", e[0] != '\0' ? e : "unknown error");
+        return REPAIR_FAILED;
+    }
+    return REPAIR_NOOP;
+}
+
+/* Go: repair - runs one recovery step. REPAIR_FAILED is fatal. */
+static repair_outcome_t app_repair(app_t *a, ws_repair_step_t s, char *err, size_t err_cap) {
     char e[WS_ERR_MAX];
+    bool applied = false;
 
     e[0] = '\0';
     switch (s) {
     case WS_STEP_CHECK_REGISTRATION:
         ws_info("checking registration", NULL);
-        if (app_refresh(a, false, e, sizeof e) != 0) {
+        if (app_refresh(a, false, &applied, e, sizeof e) != 0) {
             ws_error("registration check failed", "err=%s", e);
         }
-        return WS_OK;
+        return refresh_outcome(a, applied, e, err, err_cap);
     case WS_STEP_ROTATE_ENDPOINT: {
         char ep[WS_ENDPOINT_STR_MAX];
         ws_endpoint_t next;
-        int64_t start;
+        int64_t start, start_mono;
 
         if (a->ep_count == 0) {
-            return ws_err_set(err, err_cap, "no endpoint candidates");
+            (void)ws_err_set(err, err_cap, "no endpoint candidates");
+            return REPAIR_FAILED;
         }
         a->ep_index = (a->ep_index + 1) % a->ep_count;
         next = a->endpoints[a->ep_index];
         fmt_endpoint(&next, ep);
         ws_warn("switching endpoint", "endpoint=%s", ep);
         start = ws_wall_now_ns();
+        start_mono = ws_time_now_ns();
         if (ws_net_set_endpoint(a->net, &next, err, err_cap) != 0) {
-            return WS_ERR;
+            return REPAIR_FAILED;
         }
         a->applied_at_ns = start;
-        return WS_OK;
+        a->applied_mono_ns = start_mono;
+        a->clock_back_logged = false;
+        return REPAIR_APPLIED;
     }
     case WS_STEP_REBUILD:
         ws_warn("all endpoints failed, rebuilding tunnel", NULL);
         a->ep_index = 0;
-        if (app_refresh(a, true, e, sizeof e) != 0) {
+        if (app_refresh(a, true, &applied, e, sizeof e) != 0) {
             ws_error("rebuild failed", "err=%s", e);
         }
-        return WS_OK;
+        return refresh_outcome(a, applied, e, err, err_cap);
     case WS_STEP_EXIT:
     default:
-        return ws_err_set(err, err_cap, "tunnel cannot be repaired; exiting so the container restarts");
+        (void)ws_err_set(err, err_cap, "tunnel cannot be repaired; exiting so the container restarts");
+        return REPAIR_FAILED;
     }
 }
 
@@ -474,7 +440,8 @@ static int app_watch(app_t *a, char *err, size_t err_cap) {
     probe_ctx_t pc;
     ws_monitor_t m;
     int64_t start, next_check, next_refresh;
-    int rc = WS_OK;
+    bool refreshed;
+    int rc = WS_OK, wrc;
 
     if (local_prober(a->cfg, &prober, err, err_cap) != 0) {
         return WS_ERR;
@@ -490,7 +457,10 @@ static int app_watch(app_t *a, char *err, size_t err_cap) {
     for (;;) {
         char reason[WS_ERR_MAX], ep[WS_ENDPOINT_STR_MAX], e[WS_ERR_MAX];
         ws_wg_peer_stats_t st;
-        int64_t now = ws_time_now_ns(), wake = next_check < next_refresh ? next_check : next_refresh, before;
+        int64_t now = ws_time_now_ns(), wake = next_check < next_refresh ? next_check : next_refresh, wall,
+                applied_eff;
+        ws_monitor_phase_t was;
+        repair_outcome_t outcome;
         ws_repair_step_t s;
         ws_verdict_t v;
         bool was_healthy;
@@ -498,7 +468,12 @@ static int app_watch(app_t *a, char *err, size_t err_cap) {
         if (wake > now) {
             int64_t ms = (wake - now + NS_PER_MS - 1) / NS_PER_MS;
 
-            if (ws_stop_wait(a->stop, ms) != WS_OK) {
+            wrc = ws_stop_wait(a->stop, ms);
+            if (wrc != WS_OK) {
+                if (wrc != WS_ERR_STOPPED) {
+                    /* Only the stop token is a clean end: a failed wait must not look like one. */
+                    rc = ws_err_set(err, err_cap, "watchdog wait failed");
+                }
                 break;
             }
             now = ws_time_now_ns();
@@ -509,8 +484,13 @@ static int app_watch(app_t *a, char *err, size_t err_cap) {
         if (next_refresh <= now) {
             next_refresh = ticker_advance(next_refresh, refresh_period, now);
             e[0] = '\0';
-            if (app_refresh(a, false, e, sizeof e) != 0 && !ws_stop_is_set(a->stop)) {
+            if (app_refresh(a, false, &refreshed, e, sizeof e) != 0 && !ws_stop_is_set(a->stop)) {
                 ws_error("periodic refresh failed", "err=%s", e);
+                if (ws_net_phase(a->net) != WS_NET_READY) {
+                    /* Keep the refresh/apply error: reading wg0 state next would only mask it. */
+                    rc = ws_err_set(err, err_cap, "%s", e);
+                    break;
+                }
             }
             continue;
         }
@@ -524,9 +504,21 @@ static int app_watch(app_t *a, char *err, size_t err_cap) {
             rc = ws_err_prefix(err, err_cap, "read wg0 state");
             break;
         }
-        was_healthy = m.healthy;
-        v = ws_monitor_check(&m, ws_wall_now_ns(), a->applied_at_ns, wall_ns_of(&st), probe_connect, &pc, reason,
-                             sizeof reason);
+        wall = ws_wall_now_ns();
+        if (wall < a->applied_at_ns && !a->clock_back_logged) {
+            ws_warn("wall clock moved backwards since the tunnel was configured, grace runs on the monotonic clock",
+                    NULL);
+            a->clock_back_logged = true;
+        }
+        /* The apply moment on the clock as it reads now: monotonic elapsed time, whatever the wall clock did. */
+        applied_eff = ws_monitor_applied_wall(wall, a->applied_mono_ns, ws_time_now_ns());
+        was = ws_monitor_phase(&m);
+        was_healthy = was == WS_MON_HEALTHY || was == WS_MON_TOLERATING;
+        v = ws_monitor_check(&m, wall, applied_eff, wall_ns_of(&st), probe_connect, &pc, reason, sizeof reason);
+        if (ws_monitor_phase(&m) != was) {
+            ws_debug("watchdog phase", "from=%s to=%s", ws_monitor_phase_name(was),
+                     ws_monitor_phase_name(ws_monitor_phase(&m)));
+        }
         if (ws_stop_is_set(a->stop)) {
             break; /* a probe cut short by shutdown says nothing about the tunnel */
         }
@@ -556,14 +548,14 @@ static int app_watch(app_t *a, char *err, size_t err_cap) {
             ws_info("tunnel not healthy yet", "reason=%s endpoint=%s", reason, ep);
         }
         s = ws_monitor_next_step(&m, a->ep_count);
-        before = a->applied_at_ns;
-        if (app_repair(a, s, err, err_cap) != 0) {
+        outcome = app_repair(a, s, err, err_cap);
+        if (outcome == REPAIR_FAILED) {
             rc = WS_ERR;
             break;
         }
-        if (s == WS_STEP_CHECK_REGISTRATION && a->applied_at_ns == before && !ws_stop_is_set(a->stop)) {
+        if (s == WS_STEP_CHECK_REGISTRATION && outcome == REPAIR_NOOP && !ws_stop_is_set(a->stop)) {
             /* The registration is fine and nothing was rebuilt: move on to the next step now. */
-            if (app_repair(a, ws_monitor_next_step(&m, a->ep_count), err, err_cap) != 0) {
+            if (app_repair(a, ws_monitor_next_step(&m, a->ep_count), err, err_cap) == REPAIR_FAILED) {
                 rc = WS_ERR;
                 break;
             }
@@ -575,15 +567,29 @@ static int app_watch(app_t *a, char *err, size_t err_cap) {
 
 /* ----------------------------------------------------------------- workers */
 
+#define WORKER_COUNT 2
+#define WORKER_HEV 0
+#define WORKER_WATCH 1
+
+/* Where run_workers() is; it only ever moves forward. */
+typedef enum run_state {
+    RUN_IDLE = 0, /* nothing started */
+    RUN_STARTING, /* creating the worker threads */
+    RUN_RUNNING,  /* both workers run; waiting for stop or the first to finish */
+    RUN_STOPPING, /* inner is triggered; the started workers are winding down */
+    RUN_JOINED,   /* every started worker has been joined: results may be read */
+} run_state_t;
+
 typedef struct run_shared {
     pthread_mutex_t mu;
-    int first;        /* index of the worker that finished first, -1 while both run; under mu */
+    bool has_first;   /* a worker has finished; under mu */
+    size_t first_idx; /* which one finished first, valid when has_first; under mu */
     ws_stop_t done;   /* triggered by the first worker to finish */
 } run_shared_t;
 
 typedef struct worker {
     run_shared_t *shared;
-    int index;
+    size_t index;
     app_t *app;                 /* watch worker */
     ws_hev_supervisor_t *sup;   /* hev worker */
     int rc;                     /* owned by the worker until joined */
@@ -594,8 +600,9 @@ static void worker_finish(worker_t *w) {
     run_shared_t *sh = w->shared;
 
     (void)pthread_mutex_lock(&sh->mu);
-    if (sh->first < 0) {
-        sh->first = w->index;
+    if (!sh->has_first) {
+        sh->has_first = true;
+        sh->first_idx = w->index;
     }
     (void)pthread_mutex_unlock(&sh->mu);
     ws_stop_trigger(&sh->done);
@@ -632,55 +639,51 @@ static int start_thread(pthread_t *t, size_t stack, void *(*fn)(void *), void *a
     return rc;
 }
 
-/* Waits until the external token fires (returns true) or a worker finishes (false). */
-static bool wait_stop_or_done(const ws_stop_t *stop, const ws_stop_t *done) {
-    for (;;) {
-        struct pollfd pfd[2];
-        nfds_t n = 0;
-
-        if (ws_stop_is_set(stop)) {
-            return true;
-        }
-        if (ws_stop_is_set(done)) {
-            return false;
-        }
-        pfd[n].fd = done->rfd;
-        pfd[n].events = POLLIN;
-        pfd[n].revents = 0;
-        n++;
-        if (ws_stop_fd(stop) >= 0) {
-            pfd[n].fd = ws_stop_fd(stop);
-            pfd[n].events = POLLIN;
-            pfd[n].revents = 0;
-            n++;
-        }
-        if (poll(pfd, n, -1) < 0 && errno != EINTR) {
-            return true; /* cannot wait: shut down cleanly rather than spin */
-        }
+static void run_enter(run_state_t *state, run_state_t next) {
+    /* Forward only: a state machine that could step back could join twice or read results early. */
+    if (next > *state) {
+        *state = next;
     }
 }
 
-/* Runs the hev supervisor and the watchdog until one ends or stop fires. */
-static int run_workers(app_t *a, const ws_stop_t *stop, char *err, size_t err_cap) {
+/*
+ * Runs the hev supervisor and the watchdog until one ends or stop fires.
+ * *hev_unreaped is set when hev-socks5-server could not be confirmed
+ * terminated: the result is then an error, and the caller must keep the
+ * fail-closed guard.
+ */
+static int run_workers(app_t *a, const ws_stop_t *stop, bool *hev_unreaped, char *err, size_t err_cap) {
     ws_stop_t *inner = NULL;
     run_shared_t *sh = NULL;
     ws_hev_supervisor_t *sup = NULL;
     worker_t *w = NULL;
-    pthread_t threads[2];
-    bool started[2] = {false, false}, stopped = false, mu_init = false;
+    pthread_t threads[WORKER_COUNT];
+    run_state_t state = RUN_IDLE;
+    ws_wait_result_t waited = WS_WAIT_ERROR;
+    size_t n_started = 0, i;
+    bool mu_init = false;
     char ebuf[128];
-    int rc = WS_OK, trc, i;
+    int rc = WS_OK, trc, wait_errno = 0;
 
+    *hev_unreaped = false;
     memset(threads, 0, sizeof threads);
     inner = calloc(1, sizeof *inner);
     sh = calloc(1, sizeof *sh);
+    /*
+     * A zeroed token names fd 0 (stdin): mark every token that was allocated
+     * as unset BEFORE any branch can reach the cleanup, which closes it.
+     */
+    if (inner != NULL) {
+        *inner = (ws_stop_t)WS_STOP_UNSET;
+    }
+    if (sh != NULL) {
+        sh->done = (ws_stop_t)WS_STOP_UNSET;
+    }
     if (inner == NULL || sh == NULL) {
         rc = ws_err_set(err, err_cap, "out of memory");
         goto out;
     }
-    *inner = (ws_stop_t)WS_STOP_UNSET;
-    sh->first = -1;
-    sh->done.rfd = sh->done.wfd = -1;
+    sh->has_first = false;
     if (pthread_mutex_init(&sh->mu, NULL) != 0) {
         rc = ws_err_set(err, err_cap, "init mutex");
         goto out;
@@ -692,7 +695,7 @@ static int run_workers(app_t *a, const ws_stop_t *stop, char *err, size_t err_ca
         goto out;
     }
     sup = calloc(1, sizeof *sup);
-    w = calloc(2, sizeof *w);
+    w = calloc(WORKER_COUNT, sizeof *w);
     if (sup == NULL || w == NULL) {
         rc = ws_err_set(err, err_cap, "out of memory");
         goto out;
@@ -703,45 +706,78 @@ static int run_workers(app_t *a, const ws_stop_t *stop, char *err, size_t err_ca
     }
     a->stop = inner;
     a->mgr.api.stop = inner;
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < WORKER_COUNT; i++) {
         w[i].shared = sh;
         w[i].index = i;
         w[i].app = a;
         w[i].sup = sup;
     }
 
-    trc = start_thread(&threads[0], HEV_THREAD_STACK, hev_worker, &w[0]);
+    run_enter(&state, RUN_STARTING);
+    trc = start_thread(&threads[WORKER_HEV], HEV_THREAD_STACK, hev_worker, &w[WORKER_HEV]);
     if (trc == 0) {
-        started[0] = true;
-        trc = start_thread(&threads[1], WATCH_THREAD_STACK, watch_worker, &w[1]);
-        started[1] = trc == 0;
-    }
-    if (trc != 0) {
-        ws_stop_trigger(inner);
-        rc = ws_err_set(err, err_cap, "start thread: %s", ws_strerror(trc, ebuf, sizeof ebuf));
-        goto join;
-    }
-
-    stopped = wait_stop_or_done(stop, &sh->done);
-    if (stopped) {
-        ws_info("shutting down", NULL);
-    }
-    ws_stop_trigger(inner);
-
-join:
-    for (i = 0; i < 2; i++) {
-        if (started[i]) {
-            (void)pthread_join(threads[i], NULL);
+        n_started++;
+        trc = start_thread(&threads[WORKER_WATCH], WATCH_THREAD_STACK, watch_worker, &w[WORKER_WATCH]);
+        if (trc == 0) {
+            n_started++;
         }
     }
-    if (started[0] && started[1] && !stopped) {
-        /* Go: the first error from errc. */
-        int first = sh->first < 0 ? 0 : sh->first;
+    if (trc != 0) {
+        rc = ws_err_set(err, err_cap, "start thread: %s", ws_strerror(trc, ebuf, sizeof ebuf));
+    } else {
+        run_enter(&state, RUN_RUNNING);
+        waited = ws_wait_stop_or_done(stop, &sh->done);
+        switch (waited) {
+        case WS_WAIT_EXTERNAL_STOP:
+            ws_info("shutting down", NULL);
+            break;
+        case WS_WAIT_WORKER_DONE:
+            break;
+        case WS_WAIT_ERROR:
+            wait_errno = errno;
+            ws_error("cannot wait for the workers, shutting down", "err=%s",
+                     ws_strerror(wait_errno, ebuf, sizeof ebuf));
+            break;
+        }
+    }
+    run_enter(&state, RUN_STOPPING);
+    ws_stop_trigger(inner);
 
-        rc = w[first].rc;
-        if (rc != WS_OK) {
-            (void)ws_str_copy(err, err_cap, w[first].err);
+    /* Threads start in index order, so the started ones are exactly [0, n_started). */
+    for (i = 0; i < n_started; i++) {
+        (void)pthread_join(threads[i], NULL);
+    }
+    run_enter(&state, RUN_JOINED);
+
+    if (n_started > 0 && sup->child_unreaped) {
+        /* Whatever else ended the run - also a requested stop - hev may still be running. */
+        *hev_unreaped = true;
+        (void)ws_str_copy(err, err_cap, w[WORKER_HEV].err[0] != '\0' ? w[WORKER_HEV].err
+                                                                     : "cannot confirm hev-socks5-server terminated");
+        rc = WS_ERR;
+    } else if (state == RUN_JOINED && n_started == WORKER_COUNT) {
+        /* Go: the first error from errc. has_first/first_idx are stable now that every worker is joined. */
+        size_t first = sh->has_first ? sh->first_idx : WORKER_HEV;
+
+        switch (waited) {
+        case WS_WAIT_EXTERNAL_STOP:
+            rc = WS_OK; /* a requested shutdown: the workers' results are their reaction to it */
+            break;
+        case WS_WAIT_WORKER_DONE:
+            if (w[first].rc != WS_OK) {
+                (void)ws_str_copy(err, err_cap, w[first].err);
+                rc = WS_ERR;
+            }
+            break;
+        case WS_WAIT_ERROR:
+            /* Never a clean exit: report the worker's failure if one ended first, else the wait's. */
+            if (sh->has_first && w[first].rc != WS_OK) {
+                (void)ws_str_copy(err, err_cap, w[first].err);
+            } else {
+                (void)ws_err_set(err, err_cap, "wait for workers: %s", ws_strerror(wait_errno, ebuf, sizeof ebuf));
+            }
             rc = WS_ERR;
+            break;
         }
     }
 
@@ -771,6 +807,7 @@ int ws_app_run(const ws_config_t *cfg, const ws_stop_t *stop, char *err, size_t 
     ws_net_params_t *p = NULL;
     ws_buf_t conf;
     app_t *a;
+    bool hev_unreaped = false;
     int first, last, rc;
     char e[WS_ERR_MAX];
 
@@ -798,8 +835,12 @@ int ws_app_run(const ws_config_t *cfg, const ws_stop_t *stop, char *err, size_t 
     e[0] = '\0';
     rc = ensure_identity(a, stop, e, sizeof e);
     if (rc != WS_OK) {
-        /* Only a shutdown ends the retry loop. */
-        rc = WS_OK;
+        /* A shutdown ends the retry loop cleanly; a failed wait does not. */
+        if (rc == WS_ERR_STOPPED) {
+            rc = WS_OK;
+        } else {
+            rc = ws_err_set(err, err_cap, "%s", e);
+        }
         goto out_free;
     }
 
@@ -840,7 +881,7 @@ int ws_app_run(const ws_config_t *cfg, const ws_stop_t *stop, char *err, size_t 
     free(p);
     p = NULL;
 
-    rc = run_workers(a, stop, err, err_cap);
+    rc = run_workers(a, stop, &hev_unreaped, err, err_cap);
 
 out_net:
     if (p != NULL) {
@@ -852,9 +893,15 @@ out_net:
      * Every path here has either never started hev-socks5-server or has
      * joined its supervisor in run_workers(), which reaps it first. Only
      * now may the fail-closed rule go with the rest of the tunnel: nothing
-     * that runs as the SOCKS uid is left to use the main table.
+     * that runs as the SOCKS uid is left to use the main table. When that
+     * could not be confirmed, hev may still run: the tunnel goes, the guard
+     * stays, and the error is returned.
      */
-    ws_net_teardown(a->net);
+    if (hev_unreaped) {
+        ws_net_teardown_keep_guard(a->net);
+    } else {
+        ws_net_teardown(a->net);
+    }
     ws_net_close(a->net);
     a->net = NULL;
 out_free:
