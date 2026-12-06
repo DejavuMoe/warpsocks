@@ -1,7 +1,8 @@
 /*
  * test_app.c - tests for src/app_util.c (Go: internal/app/cli_test.go),
  * the shared timeout token and worker wait (ws_app_util.h) and the
- * watchdog phase machine (ws_watchdog.h).
+ * watchdog phase machine (ws_watchdog.h), and the prose-to-code invariants
+ * (refresh interval, secret-owner zeroization).
  */
 #include <errno.h>
 #include <stdint.h>
@@ -12,6 +13,8 @@
 
 #include "ws_app.h"
 #include "ws_app_util.h"
+#include "ws_config.h"
+#include "ws_netsetup.h"
 #include "ws_util.h"
 #include "ws_watchdog.h"
 
@@ -694,4 +697,74 @@ TEST(wait_stop_or_done_reports_errors_instead_of_a_clean_stop) {
     CHECK_INT(ws_wait_stop_or_done(NULL, &done), WS_WAIT_ERROR);
     CHECK_INT(errno, EIO);
     ws_stop_close(&done);
+}
+
+/* ---- prose-to-code invariants (README / SECURITY.md claims as compiled checks) ---- */
+
+static bool all_zero(const void *p, size_t len) {
+    const unsigned char *b = p;
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        if (b[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* README: the registration and tunnel are refreshed every 6 hours. */
+TEST(refresh_interval_invariant) {
+    CHECK_INT(WS_REFRESH_INTERVAL_SEC, 6 * 3600);
+    CHECK_INT(WS_REFRESH_INTERVAL_SEC, 21600);
+}
+
+/*
+ * ws_util.h: every struct that owns secrets has a ws_<type>_free() that wipes
+ * it. Fill the whole object (padding included) with a non-zero pattern, free
+ * it, and require every byte to be zero.
+ */
+TEST(secret_owner_zeroization_invariant) {
+    ws_config_t *cfg = malloc(sizeof *cfg);
+    ws_net_params_t *np = malloc(sizeof *np);
+    ws_buf_t buf;
+    size_t i;
+
+    REQUIRE(cfg != NULL && np != NULL);
+
+    memset(cfg, 0xA5, sizeof *cfg);
+    CHECK(!all_zero(cfg, sizeof *cfg));
+    ws_config_free(cfg);
+    CHECK(all_zero(cfg, sizeof *cfg));
+
+    memset(np, 0xA5, sizeof *np);
+    CHECK(!all_zero(np, sizeof *np));
+    ws_net_params_free(np);
+    CHECK(all_zero(np, sizeof *np));
+
+    /* a secret buffer: its storage is wiped when reset and when released */
+    ws_buf_init_secret(&buf, 256);
+    REQUIRE(ws_buf_reserve(&buf, 127) == 0);
+    REQUIRE(buf.data != NULL && buf.cap >= 128);
+    memset(buf.data, 0xA5, buf.cap);
+    buf.len = buf.cap - 1;
+    ws_buf_reset(&buf);
+    CHECK(all_zero(buf.data, buf.cap)); /* storage kept, content gone */
+    CHECK_INT(buf.len, 0);
+    for (i = 0; i < 2; i++) { /* ws_buf_free (secret) and ws_buf_free_zero */
+        memset(buf.data, 0xA5, buf.cap);
+        buf.len = buf.cap - 1;
+        if (i == 0) {
+            ws_buf_free(&buf);
+        } else {
+            ws_buf_free_zero(&buf);
+        }
+        CHECK(buf.data == NULL && buf.len == 0 && buf.cap == 0);
+        if (i == 0) {
+            REQUIRE(ws_buf_reserve(&buf, 127) == 0);
+        }
+    }
+
+    free(cfg);
+    free(np);
 }
