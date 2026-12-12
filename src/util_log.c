@@ -134,10 +134,121 @@ static void log_requote(ws_buf_t *line, size_t mark) {
 
 typedef enum log_len_mod { LM_NONE, LM_L, LM_LL, LM_Z, LM_J } log_len_mod_t;
 
-/* Interprets kvfmt (see ws_log). Returns false when it hit an unsupported conversion. */
+/*
+ * Consumes one '%' conversion specifier starting after '%' at *pp, reads its
+ * argument(s) from *ap, and appends the formatted text to line. Advances *pp
+ * past the specifier and returns true, or appends "!BADFMT" and returns false
+ * on an unsupported conversion.
+ */
+static bool log_format_spec(ws_buf_t *line, const char **pp, va_list *ap) {
+    const char *p = *pp;
+    log_len_mod_t lm = LM_NONE;
+
+    if (*p == '%') {
+        (void)ws_buf_append_char(line, '%');
+        *pp = p + 1;
+        return true;
+    }
+    if (p[0] == '.' && p[1] == '*' && p[2] == 's') {
+        int prec = va_arg(*ap, int);
+        const char *s = va_arg(*ap, const char *);
+
+        if (s != NULL && prec > 0) {
+            (void)ws_buf_append(line, s, strnlen(s, (size_t)prec));
+        }
+        *pp = p + 3;
+        return true;
+    }
+
+    /* Optional integer length modifier: l, ll, z, j. */
+    if (*p == 'l') {
+        lm = LM_L;
+        p++;
+        if (*p == 'l') {
+            lm = LM_LL;
+            p++;
+        }
+    } else if (*p == 'z') {
+        lm = LM_Z;
+        p++;
+    } else if (*p == 'j') {
+        lm = LM_J;
+        p++;
+    }
+
+    if (*p == 's' && lm == LM_NONE) {
+        const char *s = va_arg(*ap, const char *);
+
+        (void)ws_buf_append_str(line, s == NULL ? "(null)" : s);
+    } else if (*p == 'c' && lm == LM_NONE) {
+        (void)ws_buf_append_char(line, (char)va_arg(*ap, int));
+    } else if (*p == 'd' || *p == 'i') {
+        long long v;
+
+        switch (lm) {
+        case LM_L:
+            v = va_arg(*ap, long);
+            break;
+        case LM_LL:
+            v = va_arg(*ap, long long);
+            break;
+        case LM_Z:
+            v = (long long)va_arg(*ap, ssize_t);
+            break;
+        case LM_J:
+            v = (long long)va_arg(*ap, intmax_t);
+            break;
+        default:
+            v = va_arg(*ap, int);
+            break;
+        }
+        (void)ws_buf_appendf(line, "%lld", v);
+    } else if (*p == 'u' || *p == 'x') {
+        unsigned long long v;
+
+        switch (lm) {
+        case LM_L:
+            v = va_arg(*ap, unsigned long);
+            break;
+        case LM_LL:
+            v = va_arg(*ap, unsigned long long);
+            break;
+        case LM_Z:
+            v = (unsigned long long)va_arg(*ap, size_t);
+            break;
+        case LM_J:
+            v = (unsigned long long)va_arg(*ap, uintmax_t);
+            break;
+        default:
+            v = va_arg(*ap, unsigned);
+            break;
+        }
+        (void)ws_buf_appendf(line, *p == 'u' ? "%llu" : "%llx", v);
+    } else if ((*p == 'f' || *p == 'g') && lm == LM_NONE) {
+        double v = va_arg(*ap, double);
+
+        (void)ws_buf_appendf(line, *p == 'f' ? "%f" : "%g", v);
+    } else {
+        /* The remaining arguments cannot be read safely. */
+        (void)ws_buf_append_str(line, "!BADFMT");
+        return false;
+    }
+    *pp = p + 1;
+    return true;
+}
+
+/*
+ * Interprets space-separated key=value pairs in kvfmt (see ws_log). Each
+ * value is formatted directly into line and then log_requote()d in place if
+ * it contains characters that need quoting. Returns false on a malformed key
+ * or unsupported conversion specifier.
+ */
 static bool log_format_attrs(ws_buf_t *line, const char *kvfmt, va_list ap) {
     const char *p = kvfmt;
+    va_list args;
+    bool ok = true;
 
+    va_copy(args, ap);
     while (*p != '\0') {
         const char *key;
         size_t mark;
@@ -148,6 +259,7 @@ static bool log_format_attrs(ws_buf_t *line, const char *kvfmt, va_list ap) {
         if (*p == '\0') {
             break;
         }
+        /* Copy the key up to '='; a token without '=' stops attribute parsing. */
         key = p;
         while (*p != '\0' && *p != '=' && *p != ' ') {
             p++;
@@ -155,119 +267,33 @@ static bool log_format_attrs(ws_buf_t *line, const char *kvfmt, va_list ap) {
         (void)ws_buf_append_char(line, ' ');
         if (*p != '=') {
             (void)ws_buf_append_str(line, "!BADKEY");
-            return false;
+            ok = false;
+            break;
         }
         (void)ws_buf_append(line, key, (size_t)(p - key));
         (void)ws_buf_append_char(line, '=');
         p++;
+
+        /* Format the value token until the next space, then requote if needed. */
         mark = line->len;
         while (*p != '\0' && *p != ' ') {
-            log_len_mod_t lm = LM_NONE;
-
             if (*p != '%') {
                 (void)ws_buf_append_char(line, *p++);
                 continue;
             }
             p++;
-            if (*p == '%') {
-                (void)ws_buf_append_char(line, '%');
-                p++;
-                continue;
+            if (!log_format_spec(line, &p, &args)) {
+                ok = false;
+                break;
             }
-            if (p[0] == '.' && p[1] == '*' && p[2] == 's') {
-                int prec = va_arg(ap, int);
-                const char *s = va_arg(ap, const char *);
-
-                if (s != NULL && prec > 0) {
-                    (void)ws_buf_append(line, s, strnlen(s, (size_t)prec));
-                }
-                p += 3;
-                continue;
-            }
-            if (*p == 'l') {
-                lm = LM_L;
-                p++;
-                if (*p == 'l') {
-                    lm = LM_LL;
-                    p++;
-                }
-            } else if (*p == 'z') {
-                lm = LM_Z;
-                p++;
-            } else if (*p == 'j') {
-                lm = LM_J;
-                p++;
-            }
-            if (*p == 's' && lm == LM_NONE) {
-                const char *s = va_arg(ap, const char *);
-
-                (void)ws_buf_append_str(line, s == NULL ? "(null)" : s);
-            } else if (*p == 'c' && lm == LM_NONE) {
-                (void)ws_buf_append_char(line, (char)va_arg(ap, int));
-            } else if (*p == 'd' || *p == 'i') {
-                long long v;
-
-                switch (lm) {
-                case LM_L:
-                    v = va_arg(ap, long);
-                    break;
-                case LM_LL:
-                    v = va_arg(ap, long long);
-                    break;
-                case LM_Z:
-                    v = (long long)va_arg(ap, ssize_t);
-                    break;
-                case LM_J:
-                    v = (long long)va_arg(ap, intmax_t);
-                    break;
-                default:
-                    v = va_arg(ap, int);
-                    break;
-                }
-                (void)ws_buf_appendf(line, "%lld", v);
-            } else if (*p == 'u' || *p == 'x') {
-                unsigned long long v;
-
-                switch (lm) {
-                case LM_L:
-                    v = va_arg(ap, unsigned long);
-                    break;
-                case LM_LL:
-                    v = va_arg(ap, unsigned long long);
-                    break;
-                case LM_Z:
-                    v = (unsigned long long)va_arg(ap, size_t);
-                    break;
-                case LM_J:
-                    v = (unsigned long long)va_arg(ap, uintmax_t);
-                    break;
-                default:
-                    v = va_arg(ap, unsigned);
-                    break;
-                }
-                if (*p == 'u') {
-                    (void)ws_buf_appendf(line, "%llu", v);
-                } else {
-                    (void)ws_buf_appendf(line, "%llx", v);
-                }
-            } else if ((*p == 'f' || *p == 'g') && lm == LM_NONE) {
-                double v = va_arg(ap, double);
-
-                if (*p == 'f') {
-                    (void)ws_buf_appendf(line, "%f", v);
-                } else {
-                    (void)ws_buf_appendf(line, "%g", v);
-                }
-            } else {
-                /* The remaining arguments cannot be read safely. */
-                (void)ws_buf_append_str(line, "!BADFMT");
-                return false;
-            }
-            p++;
+        }
+        if (!ok) {
+            break;
         }
         log_requote(line, mark);
     }
-    return true;
+    va_end(args);
+    return ok;
 }
 
 void ws_vlog(ws_log_level_t level, const char *msg, const char *kvfmt, va_list ap) {
