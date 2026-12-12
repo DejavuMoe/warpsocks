@@ -70,28 +70,36 @@ curl -x socks5h://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace
 出力に `warp=on` が含まれていれば成功です。ID は `./data` に保存されます。起動のたびに新しいデバイスが
 登録されないよう、このディレクトリは残してください。
 
+`./data` を自分で作成する場合は所有者を root にしてください（`sudo chown root: data`）。コンテナは
+`CAP_DAC_OVERRIDE` なしで動くため、他のユーザーが所有するディレクトリには書き込めません。
+
 ## 設定
 
-`.env` で設定します。機密情報は `*_FILE` 形式（Docker secrets）も使えます。
+`.env` で設定します。`ZT_CLIENT_ID`、`ZT_CLIENT_SECRET`、`ZT_JWT`、`SOCKS_USER`、`SOCKS_PASS` は
+`*_FILE` 形式（Docker secrets）も使えます。
 
 | 変数 | 既定値 | 説明 |
 |---|---|---|
 | `BIND_IP` | `127.0.0.1` | ポートを公開するホスト側アドレス（[プロキシの公開](#プロキシの公開)を参照） |
 | `SOCKS_PORT` | `1080` | SOCKS5 ポート（TCP）。最初の UDP リレーポートも兼ねる |
-| `UDP_PORT_COUNT` / `UDP_PORT_LAST` | `32` / `1111` | UDP リレーポート `SOCKS_PORT`..`UDP_PORT_LAST`。両者を一致させること |
+| `UDP_PORT_LAST` | `1111` | 最後の UDP リレーポート。リレーポートは `SOCKS_PORT`..`UDP_PORT_LAST`（最大 1024 個） |
+| `UDP_PORT_COUNT` | 自動算出 | 任意。設定した場合、`UDP_PORT_LAST` と一致しなければ起動を拒否 |
 | `SOCKS_USER` / `SOCKS_PASS` | | ユーザー名 / パスワード認証を有効化 |
 | `WARP_MODE` | `consumer` | `consumer` または `zerotrust` |
-| `WARP_LICENSE` | | WARP+ ライセンスキー（consumer） |
+| `WARP_LICENSE` | | WARP+ ライセンスキー（consumer）。起動時に自動で適用 |
 | `ZT_TEAM` | | Zero Trust のチーム名 |
 | `ZT_CLIENT_ID` / `ZT_CLIENT_SECRET` | | Zero Trust のサービストークン |
+| `ZT_JWT` | | サービストークンの代わりに使う一回限りの Access JWT（自動の再登録は不可） |
 | `WARP_EGRESS` | `auto` | `auto`（IPv4 + IPv6）、`ipv4`、`ipv6` |
 | `WARP_ENDPOINT` | `auto` | `auto`、`v4`、`v6`、または固定の `IP:ポート` |
 | `WARP_MTU` | `1280` | トンネルの MTU。`1420` はわずかに速くなる場合あり |
 | `WARP_DNS` | Cloudflare | SOCKS のドメイン解決に使う DNS（カンマ区切り、WARP 経由で問い合わせ） |
+| `WARP_RESERVED` | `on` | 公式クライアントと同様に client ID を WireGuard の予約バイトに書き込む |
+| `SOCKS_WORKERS` | `0` | hev のワーカースレッド数。`0` = min(CPU 数, 4) |
 | `LOG_LEVEL` | `info` | `debug`、`info`、`warn`、`error` |
 
 UDP：各 UDP リレーポートは同じクライアント IP からの関連付けを同時に 1 つだけ扱います。そのため
-`UDP_PORT_COUNT` がクライアントあたりの同時 UDP 関連付け数になります。ホストとコンテナのポート番号は同一にしてください。
+リレーポート数がクライアントあたりの同時 UDP 関連付け数になります。ホストとコンテナのポート番号は同一にしてください。
 
 ## Zero Trust
 
@@ -155,12 +163,19 @@ trace が `gateway=off` を示すのは正常です。
 ## コマンド
 
 ```sh
-docker exec warpsocks warpsocks status        # 登録情報、トンネル、IPv4/IPv6 の出口
+docker exec warpsocks warpsocks status        # 登録情報、トンネル、IPv4/IPv6 の出口。異常時は終了コード 1
+docker exec warpsocks warpsocks status --json # 同じ内容を JSON で（スクリプトや監視向け）
 docker exec warpsocks warpsocks healthcheck   # ハンドシェイク + SOCKS5 経由の TCP と UDP
 docker exec warpsocks warpsocks diag          # インターフェース、ルール、経路、nftables、WireGuard
-docker exec warpsocks warpsocks license <key> # WARP+ ライセンスを適用
+docker exec warpsocks warpsocks register      # ID がまだなければ今すぐ登録
+docker exec -i warpsocks warpsocks license - < key.txt  # WARP+ ライセンスを適用（キーは標準入力から）
 docker exec warpsocks warpsocks unregister    # Cloudflare 上のデバイスを削除
+docker exec warpsocks warpsocks version
 ```
+
+`license <key>` も使えますが、キーがシェル履歴に残ります。`WARP_LICENSE` を設定するのが最も簡単です。
+`unregister` の後も、稼働中のサービスは次のヘルスチェックで新しいデバイスを登録します。完全に止めるには
+コンテナを停止してください（`docker compose down`）。
 
 ## パフォーマンス
 
@@ -189,7 +204,7 @@ xychart-beta
     bar [22.6, 26.3, 17.3]
 ```
 
-| | warpsocks | warp-docker |
+| | warpsocks v0.1.x | warp-docker |
 |---|---|---|
 | イメージのダウンロードサイズ（amd64、圧縮後） | **5.1 MB** | 386.4 MB |
 | メモリ：アイドル / 4 本ダウンロード / 1,000 接続 | **5.1 / 10.4 / 23.3 MiB** | 78.2 / 84.0 / 145.0 MiB |

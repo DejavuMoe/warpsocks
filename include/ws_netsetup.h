@@ -3,7 +3,7 @@
  * interface, uid-based policy routing for the SOCKS server, the nftables
  * rules that write WARP's reserved bytes, and resolv.conf.
  *
- * Port of the Go version's internal/netsetup. Implemented in
+ * Implemented in
  * src/netsetup*.c directly on rtnetlink, generic netlink (WireGuard) and
  * nfnetlink (nf_tables) sockets: no external tools, no OpenSSL.
  *
@@ -46,7 +46,7 @@
 #define WS_NET_MAX_LOCAL_ADDRS 32
 #define WS_NET_MAX_DNS WS_CONFIG_MAX_DNS
 
-/* The desired tunnel (Go: netsetup.Params). */
+/* The desired tunnel. */
 typedef struct ws_net_params {
     uint8_t private_key[32]; /* secret */
     uint8_t peer_key[32];
@@ -67,7 +67,7 @@ typedef struct ws_net_params {
 /* Wipes the structure (private key). */
 void ws_net_params_free(ws_net_params_t *p);
 
-/* Last handshake and byte counters of the peer (Go: netsetup.PeerStats). */
+/* Last handshake and byte counters of the peer. */
 typedef struct ws_wg_peer_stats {
     ws_endpoint_t endpoint;
     bool has_endpoint;
@@ -145,7 +145,7 @@ typedef struct ws_nft_expr_desc {
 #define WS_NFT_REWRITE_EXPRS 10
 
 /*
- * The expressions of one reserved-byte rule (Go: rewriteExprs), in order:
+ * The expressions of one reserved-byte rule, in order:
  *
  *   0 META nfproto -> r1          1 CMP r1 == NFPROTO_IPV4 (2) / NFPROTO_IPV6 (10)
  *   2 META l4proto -> r1          3 CMP r1 == IPPROTO_UDP (17)
@@ -184,7 +184,7 @@ int ws_net_render_resolv_conf(const ws_ip_t *dns, size_t n, ws_buf_t *out);
 
 /* ----------------------------------------------------------------- runtime */
 
-/* Namespace state manager (Go: netsetup.Net). Defined in netsetup.c. */
+/* Namespace state manager. Defined in netsetup.c. */
 typedef struct ws_net ws_net_t;
 
 /* Opens the netlink sockets. Release with ws_net_close(). */
@@ -365,7 +365,7 @@ typedef struct ws_nft_chain_count {
 int ws_net_nft_rule_counts(ws_nft_chain_count_t *out, size_t out_cap, size_t *out_count, char *err, size_t err_cap);
 
 /*
- * Prints the netlink part of `warpsocks diag`, in the Go version's format:
+ * Prints the netlink part of `warpsocks diag`:
  *
  *   == links
  *   <name> type=<kind> mtu=<n> state=<operstate>
@@ -373,7 +373,7 @@ int ws_net_nft_rule_counts(ws_nft_chain_count_t *out, size_t out_cap, size_t *ou
  *   == rules v4
  *   <prio>:[ from <src>/<len>][ uidrange <a>-<b>] lookup <table>
  *   == routes v4 (main + 51820)
- *   table=<n>[ unreachable] dst=<prefix|<nil>> dev=<ifindex> gw=<ip|<nil>>
+ *   table=<n>[ unreachable] dst=<prefix|none> dev=<ifindex> gw=<ip|none>
  *   == rules v6
  *   == routes v6 (main + 51820)
  *

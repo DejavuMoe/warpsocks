@@ -164,11 +164,12 @@ static int path_error(char *err, size_t err_cap, const char *what, const char *p
 /*
  * The config holds the SOCKS password. It is written to a fresh sibling
  * temporary file (mkostemps: O_EXCL, never a planted file or symlink,
- * close-on-exec), made 0400 and handed to the hev user before it is
+ * close-on-exec), made 0440 and given to the hev group before it is
  * rename()d over the target: hev never sees a partial file and the target
- * is never opened by name for writing.
+ * is never opened by name for writing. The owner stays the writer (root),
+ * so `diag` can read it back without CAP_DAC_OVERRIDE.
  */
-int ws_hev_write_config(const char *path, const char *content, uid_t uid, gid_t gid, char *err, size_t err_cap) {
+int ws_hev_write_config(const char *path, const char *content, gid_t gid, char *err, size_t err_cap) {
     char dir[WS_PATH_MAX];
     char tmp[WS_PATH_MAX + sizeof ".XXXXXX.tmp"];
     const char *what = "write";
@@ -190,13 +191,13 @@ int ws_hev_write_config(const char *path, const char *content, uid_t uid, gid_t 
     if (fd < 0) {
         return path_error(err, err_cap, "create temporary file for", path, errno);
     }
-    if (fchmod(fd, 0400) != 0) {
+    if (fchmod(fd, 0440) != 0) {
         what = "chmod";
         saved = errno;
     } else if (ws_write_all(fd, content, strlen(content)) != 0) {
         what = "write";
         saved = errno;
-    } else if ((uid != geteuid() || gid != getegid()) && fchown(fd, uid, gid) != 0) {
+    } else if (gid != getegid() && fchown(fd, (uid_t)-1, gid) != 0) {
         what = "chown";
         saved = errno;
     }

@@ -34,13 +34,13 @@
 # every matching tests/test_<name>*.c; a suite without test sources is
 # skipped, so the tree builds while modules are still being written.
 #
-#   foundation  src/util.c src/json.c src/config.c            tests/test_util_json.c tests/test_config.c
+#   foundation  src/util*.c src/json.c src/config.c           tests/test_util_json.c tests/test_config.c
 #   cfapi       src/cfapi*.c src/identity*.c                  tests/test_cfapi*.c tests/test_identity*.c
 #               (cfapi_types.c: pure codecs; cfapi_tls.c: TLS + HTTP; cfapi.c: API calls)
 #   netsetup    src/netsetup*.c                               tests/test_netsetup*.c
 #   hev         src/hev*.c src/health*.c - health_trace*.c    tests/test_hev*.c tests/test_health*.c
 #   app         src/cfapi_types.c src/watchdog*.c             tests/test_watchdog*.c tests/test_app*.c
-#               src/app_util*.c src/netsetup*.c
+#               src/app_util*.c src/netsetup*.c src/health.c
 #   binary      src/*.c (adds health_trace.c, app.c, app_cli.c, main.c)
 #
 # OpenSSL headers are included only by src/cfapi_tls.c and src/identity.c
@@ -100,11 +100,11 @@ TEST_BIN_DIR   := $(TEST_OBJ_DIR)/bin
 SRCS    := $(sort $(wildcard src/*.c))
 HEADERS := $(sort $(wildcard include/ws_*.h))
 
-FOUNDATION_SRCS := src/util.c src/json.c src/config.c
+FOUNDATION_SRCS := $(sort $(wildcard src/util*.c)) src/json.c src/config.c
 CFAPI_SRCS      := $(sort $(wildcard src/cfapi*.c src/identity*.c))
 NETSETUP_SRCS   := $(sort $(wildcard src/netsetup*.c))
 HEV_SRCS        := $(sort $(filter-out src/health_trace%,$(wildcard src/hev*.c src/health*.c)))
-APP_SRCS        := $(sort $(wildcard src/cfapi_types.c src/watchdog*.c src/app_util*.c) $(NETSETUP_SRCS))
+APP_SRCS        := $(sort $(wildcard src/cfapi_types.c src/watchdog*.c src/app_util*.c src/health.c) $(NETSETUP_SRCS))
 
 TEST_HARNESS          := tests/test_main.c
 FOUNDATION_TEST_SRCS  := tests/test_util_json.c tests/test_config.c

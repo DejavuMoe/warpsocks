@@ -4,7 +4,7 @@ services:
     container_name: warpsocks
     restart: unless-stopped
     # NET_ADMIN: wg0, routes, nftables. CHOWN/SETUID/SETGID/KILL: run and
-    # stop hev as an unprivileged user. DAC_OVERRIDE: `diag` reads its config.
+    # stop hev as an unprivileged user (CHOWN hands its config to hev's group).
     cap_drop:
       - ALL
     cap_add:
@@ -13,7 +13,6 @@ services:
       - SETUID
       - SETGID
       - KILL
-      - DAC_OVERRIDE
     security_opt:
       - no-new-privileges:true
     sysctls:
@@ -33,7 +32,10 @@ services:
         required: false
     environment:
       SOCKS_PORT: ${SOCKS_PORT:-1080}
-      UDP_PORT_COUNT: ${UDP_PORT_COUNT:-32}
+      # The relay range is SOCKS_PORT..UDP_PORT_LAST, as published above;
+      # UDP_PORT_COUNT is derived from it (when set, it must match).
+      UDP_PORT_LAST: ${UDP_PORT_LAST:-1111}
+      UDP_PORT_COUNT: ${UDP_PORT_COUNT:-}
       SOCKS_UDP_ADDR: ${BIND_IP:-127.0.0.1}
     logging:
       driver: json-file

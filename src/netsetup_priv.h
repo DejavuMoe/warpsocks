@@ -307,7 +307,7 @@ int ws_nft_build_apply_batch(ws_nl_msg_t *m, uint32_t *seq, const ws_endpoint_t 
 int ws_nft_build_delete_batch(ws_nl_msg_t *m, uint32_t *seq);
 
 /*
- * Go: applyNFT. Without reserved bytes the table is removed; otherwise the
+ * Without reserved bytes the table is removed; otherwise the
  * rules are replaced atomically.
  */
 int ws_nft_apply(const ws_endpoint_t *ep, bool has_reserved, const uint8_t reserved[3], char *err,
@@ -356,8 +356,9 @@ bool ws_net_ipv6_absent(int kerr);
 int ws_net_write_resolv_conf_path(const char *path, const ws_ip_t *dns, size_t n, char *err, size_t err_cap);
 
 /*
- * Go's net.IPNet.String() for an address of n bytes (4 or 16) and a prefix
- * length: "10.0.0.0/8", "fe80::/64", and "<nil>" for what Go cannot print.
+ * The text form of an address of n bytes (4 or 16) and a prefix length:
+ * "10.0.0.0/8", "fe80::/64"; an IPv4-mapped network prints as IPv4, and
+ * what has no such form (bad length, prefix too long) as "none".
  */
 void ws_net_format_ipnet(const uint8_t *ip, size_t n, unsigned ones, char *buf, size_t cap);
 

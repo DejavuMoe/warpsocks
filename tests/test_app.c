@@ -1,8 +1,8 @@
 /*
- * test_app.c - tests for src/app_util.c (Go: internal/app/cli_test.go),
- * the shared timeout token and worker wait (ws_app_util.h) and the
- * watchdog phase machine (ws_watchdog.h), and the prose-to-code invariants
- * (refresh interval, secret-owner zeroization).
+ * test_app.c - tests for src/app_util.c (diag masking, status reports,
+ * handshake times), the shared timeout token and worker wait
+ * (ws_app_util.h) and the watchdog phase machine (ws_watchdog.h), and the
+ * prose-to-code invariants (refresh interval, secret-owner zeroization).
  */
 #include <errno.h>
 #include <stdint.h>
@@ -14,6 +14,7 @@
 #include "ws_app.h"
 #include "ws_app_util.h"
 #include "ws_config.h"
+#include "ws_json.h"
 #include "ws_netsetup.h"
 #include "ws_util.h"
 #include "ws_watchdog.h"
@@ -197,8 +198,8 @@ TEST(short_err) {
     CHECK(strncmp(out, long_err, 120) == 0);
     CHECK_STR(out + 120, "...");
 
-    ws_short_err(WS_ERR_STOPPED, "context canceled", out, sizeof out);
-    CHECK_STR(out, "context canceled");
+    ws_short_err(WS_ERR_STOPPED, "stopped", out, sizeof out);
+    CHECK_STR(out, "stopped");
 
     /* A small output buffer is never overrun. */
     ws_short_err(WS_ERR, long_err, out, 8);
@@ -209,7 +210,282 @@ TEST(usage_text) {
     CHECK(strncmp(WS_USAGE_TEXT, "warpsocks - Cloudflare WARP as a SOCKS5 proxy\n\nUsage: warpsocks <command>\n", 74) ==
           0);
     CHECK(strstr(WS_USAGE_TEXT, "  license <key>  bind a WARP+ license (consumer)\n") != NULL);
+    CHECK(strstr(WS_USAGE_TEXT, "  license -      ") != NULL);
+    CHECK(strstr(WS_USAGE_TEXT, "  status --json  ") != NULL);
+    /* register talks to Cloudflare: the help must not claim it stays off the network. */
+    CHECK(strstr(WS_USAGE_TEXT, "does not touch the network") == NULL);
     CHECK(ws_str_has_suffix(WS_USAGE_TEXT, "See https://github.com/DejavuMoe/warpsocks\n"));
+}
+
+/* ------------------------------------------------------- handshake times */
+
+TEST(handshake_times) {
+    ws_wg_peer_stats_t st;
+
+    memset(&st, 0, sizeof st);
+    CHECK(ws_handshake_never(&st));
+    CHECK_INT(ws_handshake_wall_ns(&st), 0);
+
+    st.last_handshake_nsec = 1; /* not "never" any more */
+    CHECK(!ws_handshake_never(&st));
+    CHECK_INT(ws_handshake_wall_ns(&st), 1);
+
+    st.last_handshake_sec = 1000;
+    st.last_handshake_nsec = 0;
+    CHECK_INT(ws_handshake_wall_ns(&st), INT64_C(1000) * WS_NS_PER_SEC);
+    /* Rounded half away from zero. */
+    CHECK_INT(ws_handshake_age_sec(&st, INT64_C(1005) * WS_NS_PER_SEC + WS_NS_PER_SEC / 2 - 1), 5);
+    CHECK_INT(ws_handshake_age_sec(&st, INT64_C(1005) * WS_NS_PER_SEC + WS_NS_PER_SEC / 2), 6);
+    CHECK_INT(ws_handshake_age_sec(&st, INT64_C(995) * WS_NS_PER_SEC - WS_NS_PER_SEC / 2), -6); /* a clock step back */
+
+    st.last_handshake_sec = INT64_MAX;
+    CHECK_INT(ws_handshake_wall_ns(&st), INT64_MAX); /* saturated */
+    st.last_handshake_sec = INT64_MIN;
+    CHECK_INT(ws_handshake_wall_ns(&st), INT64_MIN + 1);
+}
+
+/* ----------------------------------------------------------- license stdin */
+
+static int read_key_from_bytes(const void *data, size_t len, char *key, size_t cap, char *err, size_t err_cap) {
+    int pfd[2];
+    int rc;
+
+    if (pipe(pfd) != 0) {
+        return -99;
+    }
+    if (len > 0 && ws_write_all(pfd[1], data, len) != 0) {
+        (void)close(pfd[0]);
+        (void)close(pfd[1]);
+        return -99;
+    }
+    (void)close(pfd[1]);
+    rc = ws_read_license_key(pfd[0], NULL, key, cap, err, err_cap);
+    (void)close(pfd[0]);
+    return rc;
+}
+
+TEST(read_license_key) {
+    char key[16];
+    char err[WS_ERR_MAX];
+    int pfd[2];
+    ws_stop_t parent = WS_STOP_UNSET;
+    ws_timeout_t timer;
+    int rc;
+
+    /* Normal first line: surrounding whitespace and CRLF are trimmed; second line ignored. */
+    REQUIRE(read_key_from_bytes("  abc-123 \r\nsecond-line\n", 24, key, sizeof key, err, sizeof err) == WS_OK);
+    CHECK_STR(key, "abc-123");
+
+    /* EOF without trailing newline. */
+    REQUIRE(read_key_from_bytes("key-eof", 7, key, sizeof key, err, sizeof err) == WS_OK);
+    CHECK_STR(key, "key-eof");
+
+    /* Empty or whitespace-only input is rejected and leaves key wiped. */
+    memset(key, 'x', sizeof key);
+    CHECK_INT(read_key_from_bytes("  \r\n", 4, key, sizeof key, err, sizeof err), WS_ERR);
+    CHECK(strstr(err, "no license key on standard input") != NULL);
+    CHECK_INT(key[0], 0);
+
+    /* NUL byte is rejected as non-text and wipes key. */
+    memset(key, 'x', sizeof key);
+    CHECK_INT(read_key_from_bytes("abc\0def\n", 8, key, sizeof key, err, sizeof err), WS_ERR);
+    CHECK(strstr(err, "not text") != NULL);
+    CHECK_INT(key[0], 0);
+
+    /* Input longer than cap - 1 is rejected and wipes key. */
+    memset(key, 'x', sizeof key);
+    CHECK_INT(read_key_from_bytes("0123456789abcdef\n", 17, key, sizeof key, err, sizeof err), WS_ERR);
+    CHECK(strstr(err, "too long") != NULL);
+    CHECK_INT(key[0], 0);
+
+    /* Triggering stop interrupts a blocked read without hanging. */
+    REQUIRE(pipe(pfd) == 0);
+    REQUIRE(ws_stop_init(&parent) == 0);
+    REQUIRE(ws_timeout_start(&timer, &parent, 40, err, sizeof err) == 0);
+    memset(key, 'x', sizeof key);
+    rc = ws_read_license_key(pfd[0], &timer.stop, key, sizeof key, err, sizeof err);
+    CHECK_INT(rc, WS_ERR_STOPPED);
+    CHECK_STR(err, "stopped");
+    CHECK_INT(key[0], 0);
+    CHECK_INT(ws_timeout_end(&timer), WS_TIMEOUT_FIRED);
+    ws_stop_close(&parent);
+    (void)close(pfd[0]);
+    (void)close(pfd[1]);
+}
+
+/* ------------------------------------------------------------------ status */
+
+/* A healthy report: registered, handshaking, IPv4 through WARP, IPv6 failing. */
+static void sample_status(ws_status_t *s) {
+    memset(s, 0, sizeof *s);
+    s->registered = true;
+    (void)ws_str_copy(s->source, sizeof s->source, "consumer");
+    (void)ws_str_copy(s->device, sizeof s->device, "dev-1");
+    (void)ws_str_copy(s->account_type, sizeof s->account_type, "free");
+    (void)ws_str_copy(s->addr_v4, sizeof s->addr_v4, "172.16.0.2");
+    (void)ws_str_copy(s->addr_v6, sizeof s->addr_v6, "2606:4700:110::1");
+    s->registered_at = 1764417600; /* 2025-11-29T12:00:00Z */
+    s->refreshed_at = 1764421200;
+    s->tunnel_ok = true;
+    s->wg.has_endpoint = true;
+    REQUIRE(ws_endpoint_parse("162.159.192.1:2408", &s->wg.endpoint) == 0);
+    s->wg.last_handshake_sec = 1764421190;
+    s->wg.rx_bytes = 1536;
+    s->wg.tx_bytes = 100;
+    s->handshake_age_sec = 75;
+    s->egress[0].name = "ipv4";
+    s->egress[0].ok = true;
+    (void)ws_str_copy(s->egress[0].trace.ip, sizeof s->egress[0].trace.ip, "104.28.1.1");
+    (void)ws_str_copy(s->egress[0].trace.warp, sizeof s->egress[0].trace.warp, "on");
+    (void)ws_str_copy(s->egress[0].trace.gateway, sizeof s->egress[0].trace.gateway, "off");
+    (void)ws_str_copy(s->egress[0].trace.colo, sizeof s->egress[0].trace.colo, "LAX");
+    (void)ws_str_copy(s->egress[0].trace.loc, sizeof s->egress[0].trace.loc, "US");
+    s->egress[1].name = "ipv6";
+    (void)ws_str_copy(s->egress[1].error, sizeof s->egress[1].error, "timeout");
+}
+
+TEST(status_health_verdict) {
+    ws_status_t s;
+    char why[WS_ERR_MAX];
+
+    sample_status(&s);
+    CHECK(ws_status_healthy(&s, why, sizeof why));
+    CHECK_STR(why, "");
+    CHECK(ws_status_healthy(&s, NULL, 0));
+
+    s.egress[0].ok = false;
+    CHECK(!ws_status_healthy(&s, why, sizeof why));
+    CHECK_STR(why, "no egress through WARP");
+
+    sample_status(&s);
+    (void)ws_str_copy(s.egress[0].trace.warp, sizeof s.egress[0].trace.warp, "off"); /* answers, but not via WARP */
+    CHECK(!ws_status_healthy(&s, why, sizeof why));
+    CHECK_STR(why, "no egress through WARP");
+
+    sample_status(&s);
+    s.wg.last_handshake_sec = 0;
+    CHECK(!ws_status_healthy(&s, why, sizeof why));
+    CHECK_STR(why, "no handshake with the WARP endpoint yet");
+
+    sample_status(&s);
+    s.tunnel_ok = false;
+    (void)ws_str_copy(s.tunnel_error, sizeof s.tunnel_error, "no such device");
+    CHECK(!ws_status_healthy(&s, why, sizeof why));
+    CHECK_STR(why, "tunnel: no such device");
+
+    s.registered = false;
+    CHECK(!ws_status_healthy(&s, why, sizeof why));
+    CHECK_STR(why, "no registration");
+}
+
+TEST(status_text) {
+    ws_status_t s;
+    ws_buf_t b;
+
+    sample_status(&s);
+    s.license_bound = true;
+    (void)ws_str_copy(s.organization, sizeof s.organization, "Example");
+    ws_buf_init(&b, 0);
+    REQUIRE(ws_status_render_text(&s, &b) == 0);
+    CHECK_STR(ws_buf_cstr(&b), "registration: consumer\n"
+                               "  device:       dev-1\n"
+                               "  account type: free\n"
+                               "  license:      bound\n"
+                               "  organization: Example\n"
+                               "  tunnel addrs: 172.16.0.2 2606:4700:110::1\n"
+                               "  registered:   2025-11-29T12:00:00Z\n"
+                               "  refreshed:    2025-11-29T13:00:00Z\n"
+                               "tunnel:\n"
+                               "  endpoint:  162.159.192.1:2408\n"
+                               "  handshake: 1m15s ago\n"
+                               "  rx/tx:     1.5 KiB / 100 B\n"
+                               "egress:\n"
+                               "  ipv4: 104.28.1.1 warp=on gateway=off colo=LAX loc=US\n"
+                               "  ipv6: unavailable (timeout)\n"
+                               "health: ok\n");
+    ws_buf_free(&b);
+
+    /* Nothing registered, no tunnel, nothing reachable. */
+    memset(&s, 0, sizeof s);
+    (void)ws_str_copy(s.tunnel_error, sizeof s.tunnel_error, "wg0: no such device");
+    s.egress[0].name = "ipv4";
+    s.egress[1].name = "ipv6";
+    (void)ws_str_copy(s.egress[0].error, sizeof s.egress[0].error, "connection refused");
+    (void)ws_str_copy(s.egress[1].error, sizeof s.egress[1].error, "connection refused");
+    ws_buf_init(&b, 0);
+    REQUIRE(ws_status_render_text(&s, &b) == 0);
+    CHECK_STR(ws_buf_cstr(&b), "registration: none\n"
+                               "tunnel: wg0: no such device\n"
+                               "egress:\n"
+                               "  ipv4: unavailable (connection refused)\n"
+                               "  ipv6: unavailable (connection refused)\n"
+                               "health: degraded (no registration)\n");
+    ws_buf_free(&b);
+
+    /* A tunnel without endpoint or handshake says so in words. */
+    sample_status(&s);
+    s.wg.has_endpoint = false;
+    s.wg.last_handshake_sec = 0;
+    ws_buf_init(&b, 0);
+    REQUIRE(ws_status_render_text(&s, &b) == 0);
+    CHECK(strstr(ws_buf_cstr(&b), "  endpoint:  none\n  handshake: never\n") != NULL);
+    CHECK(strstr(ws_buf_cstr(&b), "health: degraded (no handshake with the WARP endpoint yet)\n") != NULL);
+    ws_buf_free(&b);
+}
+
+TEST(status_json) {
+    ws_status_t s;
+    ws_buf_t b;
+    ws_json_t *doc = NULL;
+    const ws_json_t *reg, *tun, *eg;
+    char err[WS_ERR_MAX] = "";
+    bool flag = false;
+
+    sample_status(&s);
+    ws_buf_init(&b, 0);
+    REQUIRE(ws_status_render_json(&s, &b) == 0);
+    REQUIRE(b.len > 2 && b.data[b.len - 1] == '\n');
+    REQUIRE(ws_json_parse(b.data, b.len - 1, &doc, err, sizeof err) == 0);
+    CHECK(ws_json_get_bool(doc, "healthy", false));
+    CHECK(ws_json_is_null(ws_json_obj_get(doc, "problem")));
+
+    reg = ws_json_obj_get(doc, "registration");
+    CHECK_STR(ws_json_get_str(reg, "device", ""), "dev-1");
+    CHECK_STR(ws_json_get_str(reg, "registered", ""), "2025-11-29T12:00:00Z");
+    REQUIRE(ws_json_as_bool(ws_json_obj_get(reg, "license_bound"), &flag) == 0);
+    CHECK(!flag);
+    CHECK(ws_json_is_null(ws_json_obj_get(reg, "organization")));
+
+    tun = ws_json_obj_get(doc, "tunnel");
+    CHECK(ws_json_get_bool(tun, "ok", false));
+    CHECK_STR(ws_json_get_str(tun, "endpoint", ""), "162.159.192.1:2408");
+    CHECK_STR(ws_json_get_str(tun, "last_handshake", ""), "2025-11-29T12:59:50Z");
+    CHECK_INT(ws_json_get_i64(tun, "handshake_age_sec", -1), 75);
+    CHECK_INT(ws_json_get_i64(tun, "rx_bytes", -1), 1536);
+
+    eg = ws_json_obj_get(doc, "egress");
+    CHECK(ws_json_get_bool(ws_json_obj_get(eg, "ipv4"), "ok", false));
+    CHECK_STR(ws_json_get_str(ws_json_obj_get(eg, "ipv4"), "colo", ""), "LAX");
+    CHECK(!ws_json_get_bool(ws_json_obj_get(eg, "ipv6"), "ok", true));
+    CHECK_STR(ws_json_get_str(ws_json_obj_get(eg, "ipv6"), "error", ""), "timeout");
+    ws_json_free(doc);
+    doc = NULL;
+    ws_buf_free(&b);
+
+    /* Degraded: the problem is named, missing parts are null or carry an error. */
+    memset(&s, 0, sizeof s);
+    (void)ws_str_copy(s.tunnel_error, sizeof s.tunnel_error, "wg0: no such device");
+    s.egress[0].name = "ipv4";
+    s.egress[1].name = "ipv6";
+    ws_buf_init(&b, 0);
+    REQUIRE(ws_status_render_json(&s, &b) == 0);
+    REQUIRE(ws_json_parse(b.data, b.len, &doc, err, sizeof err) == 0);
+    CHECK(!ws_json_get_bool(doc, "healthy", true));
+    CHECK_STR(ws_json_get_str(doc, "problem", ""), "no registration");
+    CHECK(ws_json_is_null(ws_json_obj_get(doc, "registration")));
+    CHECK_STR(ws_json_get_str(ws_json_obj_get(doc, "tunnel"), "error", ""), "wg0: no such device");
+    ws_json_free(doc);
+    ws_buf_free(&b);
 }
 
 /* ------------------------------------------------- SM-01/07: watchdog phase */
@@ -554,10 +830,10 @@ TEST(timeout_fires_after_deadline) {
 
     (void)ws_str_copy(err, sizeof err, "dial: canceled");
     CHECK_INT(ws_timeout_result(WS_ERR_STOPPED, WS_TIMEOUT_FIRED, err, sizeof err), WS_ERR_TIMEOUT);
-    CHECK_STR(err, "dial: canceled: context deadline exceeded");
+    CHECK_STR(err, "dial: canceled: timed out");
     err[0] = '\0';
     CHECK_INT(ws_timeout_result(WS_ERR, WS_TIMEOUT_FIRED, err, sizeof err), WS_ERR_TIMEOUT);
-    CHECK_STR(err, "context deadline exceeded");
+    CHECK_STR(err, "timed out");
     CHECK_INT(ws_timeout_result(WS_OK, WS_TIMEOUT_FIRED, err, sizeof err), WS_OK); /* success stays success */
 }
 

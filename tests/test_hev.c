@@ -265,7 +265,7 @@ TEST(write_config_replaces_readonly_file) {
         int fd;
         ssize_t n;
 
-        REQUIRE(ws_hev_write_config(path, contents[i], geteuid(), getegid(), err, sizeof err) == WS_OK);
+        REQUIRE(ws_hev_write_config(path, contents[i], getegid(), err, sizeof err) == WS_OK);
         fd = open(path, O_RDONLY);
         REQUIRE(fd >= 0);
         n = read(fd, got, sizeof got - 1);
@@ -274,7 +274,8 @@ TEST(write_config_replaces_readonly_file) {
         (void)close(fd);
         CHECK_STR(got, contents[i]);
         REQUIRE(stat(path, &st) == 0);
-        CHECK_INT(st.st_mode & 0777, 0400);
+        CHECK_INT(st.st_mode & 0777, 0440);
+        CHECK_INT(st.st_uid, geteuid()); /* the writer keeps ownership: diag needs no DAC_OVERRIDE */
     }
 }
 

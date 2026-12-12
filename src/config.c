@@ -1,7 +1,7 @@
 /*
- * config.c - settings from environment variables. A port of the Go
- * version's internal/config/config.go; the checks run in the same order so
- * that the joined error message lists problems in the same order.
+ * config.c - settings from environment variables. The checks run in a
+ * fixed order, so the joined error message always lists problems in the
+ * same order.
  */
 #include "ws_config.h"
 
@@ -19,7 +19,7 @@ typedef struct span {
 
 /* ---------------------------------------------------------------- helpers */
 
-/* Go's env(): the trimmed value, or "not set" when it is missing or blank. */
+/* The trimmed value, or "not set" when it is missing or blank. */
 static span_t env_span(const char *key) {
     span_t s = {NULL, 0};
     const char *v = getenv(key);
@@ -44,8 +44,8 @@ static span_t env_or(const char *key, const char *def) {
 }
 
 /*
- * Case-insensitive comparison with a lower-case literal of n bytes (Go
- * lowercases these values first). Use SPAN_IEQ, which passes the literal's
+ * Case-insensitive comparison with a lower-case literal of n bytes (these
+ * values are matched in lower case). Use SPAN_IEQ, which passes the literal's
  * length from sizeof.
  */
 static bool span_ieq_n(span_t s, const char *lit, size_t n) {
@@ -83,7 +83,7 @@ static void add_err(ws_buf_t *errs, const char *fmt, ...) {
     va_end(ap);
 }
 
-/* Appends v the way Go's %q prints it, optionally lowercased first. */
+/* Appends v quoted by ws_buf_append_quoted, optionally lowercased first. */
 static void append_quoted(ws_buf_t *errs, span_t v, bool lower) {
     ws_buf_t tmp;
 
@@ -118,7 +118,7 @@ static void copy_field(ws_buf_t *errs, const char *name, char *dst, size_t cap, 
 }
 
 /*
- * A secret from Go's secret(): either the value of KEY, which stays in the
+ * A secret: either the value of KEY, which stays in the
  * environment (no copy, no allocation), or the trimmed content of the file
  * named by KEY_FILE (Docker secrets), held in a wiped-on-free buffer.
  */
@@ -209,7 +209,7 @@ static void copy_secret(ws_buf_t *errs, const char *name, char *dst, size_t cap,
     }
 }
 
-/* Go's intEnv(): the default when unset; 0 after recording an error. */
+/* An integer variable: the default when unset; 0 after recording an error. */
 static int int_env(ws_buf_t *errs, const char *key, int def, int lo, int hi) {
     span_t v = env_span(key);
     int64_t n = 0;
@@ -226,7 +226,7 @@ static int int_env(ws_buf_t *errs, const char *key, int def, int lo, int hi) {
     return (int)n;
 }
 
-/* Go's parseAddr(): a plain IP address; zones get their own message. */
+/* A plain IP address; zones get their own message. */
 static int parse_addr(ws_buf_t *errs, const char *key, span_t v, ws_ip_t *out) {
     const char *pct;
     ws_ip_t prefix;
@@ -241,9 +241,9 @@ static int parse_addr(ws_buf_t *errs, const char *key, span_t v, ws_ip_t *out) {
         append_quoted(errs, v, false);
         (void)ws_buf_append_str(errs, ": zones are not supported");
     } else {
-        (void)ws_buf_appendf(errs, "%s: ParseAddr(", key);
+        (void)ws_buf_appendf(errs, "%s: ", key);
         append_quoted(errs, v, false);
-        (void)ws_buf_append_str(errs, "): unable to parse IP");
+        (void)ws_buf_append_str(errs, " is not an IP address");
     }
     return -1;
 }
@@ -292,7 +292,7 @@ int ws_config_load(ws_config_t *cfg, char *err, size_t err_cap) {
     ws_buf_t errs;
     secret_t zt_id, zt_secret, zt_jwt, user, pass;
     span_t mode, team, v;
-    bool failed;
+    bool failed, count_set, last_set;
 
     if (cfg == NULL) {
         return ws_err_set(err, err_cap, "configuration: invalid argument");
@@ -318,7 +318,7 @@ int ws_config_load(ws_config_t *cfg, char *err, size_t err_cap) {
     if (SPAN_IEQ(mode, "consumer")) {
         cfg->mode = WS_MODE_CONSUMER;
         if (team.p != NULL) {
-            /* Unused in this mode; kept when it fits, like the Go version did. */
+            /* Unused in this mode; kept when it fits, as earlier versions did. */
             (void)ws_str_copyn(cfg->zt_team, sizeof cfg->zt_team, team.p, team.len);
         }
     } else if (SPAN_IEQ(mode, "zerotrust")) {
@@ -370,8 +370,39 @@ int ws_config_load(ws_config_t *cfg, char *err, size_t err_cap) {
 
     cfg->mtu = int_env(&errs, "WARP_MTU", 1280, 1280, 1500);
     cfg->socks_port = int_env(&errs, "SOCKS_PORT", 1080, 1, 65535);
-    cfg->udp_port_count = int_env(&errs, "UDP_PORT_COUNT", 32, 1, 1024);
-    if (cfg->socks_port + cfg->udp_port_count - 1 > 65535) {
+    count_set = env_span("UDP_PORT_COUNT").p != NULL;
+    cfg->udp_port_count = int_env(&errs, "UDP_PORT_COUNT", 32, 1, WS_CONFIG_MAX_UDP_PORTS);
+    last_set = env_span("UDP_PORT_LAST").p != NULL;
+    if (last_set) {
+        /*
+         * compose.yaml publishes SOCKS_PORT..UDP_PORT_LAST: the relay range
+         * follows it, so the two can never silently disagree.
+         */
+        int last = int_env(&errs, "UDP_PORT_LAST", 0, 1, 65535);
+
+        if (last > 0 && cfg->socks_port > 0 && cfg->udp_port_count > 0) {
+            int want = cfg->socks_port + cfg->udp_port_count - 1;
+
+            if (!count_set) {
+                int hi = cfg->socks_port + WS_CONFIG_MAX_UDP_PORTS - 1;
+
+                if (hi > 65535) {
+                    hi = 65535;
+                }
+                if (last < cfg->socks_port || last > hi) {
+                    add_err(&errs, "UDP_PORT_LAST must be in [%d, %d], got %d", cfg->socks_port, hi, last);
+                } else {
+                    cfg->udp_port_count = last - cfg->socks_port + 1;
+                }
+            } else if (last != want) {
+                add_err(&errs,
+                        "UDP_PORT_LAST (%d) must equal SOCKS_PORT + UDP_PORT_COUNT - 1 (%d); "
+                        "leave UDP_PORT_COUNT unset to derive it from UDP_PORT_LAST",
+                        last, want);
+            }
+        }
+    }
+    if ((!last_set || count_set) && cfg->socks_port + cfg->udp_port_count - 1 > 65535) {
         add_err(&errs, "SOCKS_PORT + UDP_PORT_COUNT exceeds 65535");
     }
     cfg->workers = int_env(&errs, "SOCKS_WORKERS", 0, 0, 64);
@@ -444,7 +475,7 @@ int ws_config_load(ws_config_t *cfg, char *err, size_t err_cap) {
     } else if (SPAN_IEQ(v, "error")) {
         cfg->log_level = WS_LOG_ERROR;
     } else {
-        add_err(&errs, "LOG_LEVEL must be debug, info, warn or error");
+        add_err_got(&errs, "LOG_LEVEL must be debug, info, warn or error, got ", v, true);
     }
 
     secret_free(&zt_id);

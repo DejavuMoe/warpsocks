@@ -1,5 +1,5 @@
 /*
- * test_util_json.c - tests for src/util.c and src/json.c.
+ * test_util_json.c - tests for src/util*.c and src/json.c.
  *
  * Also includes every public header in one translation unit, which proves
  * that they can be used together.
@@ -1926,7 +1926,7 @@ TEST(log_quoting) {
 
         ws_info("m", "s=%s", nil);
     }
-    CHECK_STR(capture_line(&c), "level=INFO msg=m s=<nil>\n");
+    CHECK_STR(capture_line(&c), "level=INFO msg=m s=(null)\n");
 
     capture_end(&c);
 }

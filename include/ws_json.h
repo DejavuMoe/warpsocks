@@ -131,7 +131,7 @@ bool ws_json_get_bool(const ws_json_t *obj, const char *key, bool def);
  * struct field. Return value:
  *    1  the member exists with the right type; *out is set
  *    0  the member is missing or null; *out is left untouched
- *   -1  the member has another type (Go: UnmarshalTypeError)
+ *   -1  the member has another type
  * ws_json_field_str copies into dst[cap] and also returns -1 when the
  * string does not fit or contains a NUL byte; dst is "" in that case.
  */

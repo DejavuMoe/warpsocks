@@ -1,6 +1,6 @@
 /*
  * watchdog.c - the watchdog's decision logic and the pure planning helpers
- * of the run loop (Go: internal/app/watchdog.go and params.go).
+ * of the run loop.
  *
  * Free of I/O: the probe is injected, and the only module besides the
  * foundation this file needs is src/cfapi_types.c.
@@ -10,8 +10,6 @@
 #include <limits.h>
 #include <stdint.h>
 #include <string.h>
-
-#define NS_PER_SEC INT64_C(1000000000)
 
 /* a - b, saturated to the int64_t range (Go's Time.Sub saturates the same way). */
 static int64_t sub_sat(int64_t a, int64_t b) {
@@ -163,7 +161,7 @@ int64_t ws_monitor_applied_wall(int64_t now_wall_ns, int64_t applied_mono_ns, in
     return sub_sat(now_wall_ns, elapsed);
 }
 
-/* Go: monitor.fail. Turning unhealthy from a healthy phase restarts the repair cycle. */
+/* Turning unhealthy from a healthy phase restarts the repair cycle. */
 static ws_verdict_t monitor_fail(ws_monitor_t *m, const char *prefix, const char *text, char *reason, size_t cap) {
     switch (m->phase) {
     case WS_MON_HEALTHY:
@@ -196,10 +194,11 @@ ws_verdict_t ws_monitor_check(ws_monitor_t *m, int64_t now_ns, int64_t applied_a
         /* Raw wall times that went back past the reconfiguration: no verdict, see ws_monitor_applied_wall(). */
         return WS_VERDICT_WAIT;
     }
-    if (sub_sat(now_ns, applied_at_ns) < (int64_t)WS_HANDSHAKE_GRACE_SEC * NS_PER_SEC) {
+    if (sub_sat(now_ns, applied_at_ns) < (int64_t)WS_HANDSHAKE_GRACE_SEC * WS_NS_PER_SEC) {
         return WS_VERDICT_WAIT;
     }
-    if (last_handshake_ns == 0 || sub_sat(now_ns, last_handshake_ns) >= (int64_t)WS_HANDSHAKE_MAX_AGE_SEC * NS_PER_SEC) {
+    if (last_handshake_ns == 0 ||
+        sub_sat(now_ns, last_handshake_ns) >= (int64_t)WS_HANDSHAKE_MAX_AGE_SEC * WS_NS_PER_SEC) {
         return monitor_fail(m, "", "no recent handshake", reason, reason_cap);
     }
     if (last_handshake_ns > now_ns) {
@@ -214,7 +213,7 @@ ws_verdict_t ws_monitor_check(ws_monitor_t *m, int64_t now_ns, int64_t applied_a
     if (m->last_probe_ns > now_ns) {
         m->last_probe_ns = 0; /* the clock went back: a probe "from the future" proves nothing */
     }
-    if (healthy && sub_sat(now_ns, m->last_probe_ns) < (int64_t)WS_PROBE_INTERVAL_SEC * NS_PER_SEC) {
+    if (healthy && sub_sat(now_ns, m->last_probe_ns) < (int64_t)WS_PROBE_INTERVAL_SEC * WS_NS_PER_SEC) {
         return WS_VERDICT_HEALTHY;
     }
     perr[0] = '\0';

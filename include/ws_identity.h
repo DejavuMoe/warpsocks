@@ -2,10 +2,11 @@
  * ws_identity.h - the persisted WARP registration (identity.json) and the
  * manager that registers, refreshes and deletes it.
  *
- * Port of the Go version's internal/identity. Implemented in
- * src/identity.c, which uses OpenSSL only for the X25519 key pair.
+ * Implemented in src/identity.c, which uses OpenSSL only for the X25519
+ * key pair.
  *
- * File format - must stay readable and writable by both implementations:
+ * File format - must stay readable and writable by v0.1.x (the Go
+ * implementation) too, so a downgrade keeps the registration:
  *
  *   {
  *     "version": 1,
@@ -21,10 +22,10 @@
  *     "refreshed_at": "2026-11-29T12:00:00Z"
  *   }
  *
- * written with two-space indentation and no trailing newline (Go:
- * json.MarshalIndent). Timestamps are RFC 3339 in UTC. Files written by the
- * Go version carry fractional seconds and possibly unknown members; both
- * are accepted on load and dropped on the next save.
+ * written with two-space indentation and no trailing newline. Timestamps
+ * are RFC 3339 in UTC. Files written by v0.1.x carry fractional seconds
+ * and possibly unknown members; both are accepted on load and dropped on
+ * the next save.
  */
 #ifndef WS_IDENTITY_H
 #define WS_IDENTITY_H
@@ -46,7 +47,7 @@
 
 _Static_assert(WS_CF_LICENSE_MAX == WS_LICENSE_MAX, "license fields must have the same size");
 
-/* The persisted registration (Go: identity.Identity). */
+/* The persisted registration. */
 typedef struct ws_identity {
     int version;
     char source[WS_CONFIG_SOURCE_MAX];  /* ws_config_source() at registration time */
@@ -65,8 +66,8 @@ typedef struct ws_identity {
 void ws_identity_free(ws_identity_t *id);
 
 /*
- * Decodes a WireGuard key: standard padded base64 of exactly 32 bytes
- * (Go: wgtypes.ParseKey). On failure key is wiped.
+ * Decodes a WireGuard key: standard padded base64 of exactly 32 bytes.
+ * On failure key is wiped.
  */
 int ws_wg_parse_key(const char *b64, uint8_t key[WS_WG_KEY_LEN]);
 /* ws_wg_parse_key(id->private_key). */
@@ -134,7 +135,7 @@ typedef struct ws_id_manager {
     ws_cfapi_client_t api;
 } ws_id_manager_t;
 
-/* Go: app.NewManager. Sets up the store for cfg->data_dir and a production API client. */
+/* Sets up the store for cfg->data_dir and a production API client. */
 int ws_id_manager_init(ws_id_manager_t *m, const ws_config_t *cfg, const ws_stop_t *stop);
 
 /*

@@ -1,9 +1,9 @@
 /*
  * ws_config.h - runtime settings parsed from environment variables.
  *
- * A 1:1 port of the Go version's internal/config: the same variables,
- * defaults, ranges, *_FILE secret handling and validation order, so an
- * existing .env / compose.yaml keeps working unchanged.
+ * The variables, defaults, ranges, *_FILE secret handling and validation
+ * order are those of v0.1.x, so an existing .env / compose.yaml keeps
+ * working unchanged.
  *
  *   WARP_MODE        consumer (default) | zerotrust
  *   WARP_LICENSE     WARP+ license key (consumer)
@@ -18,6 +18,9 @@
  *   WARP_DNS         comma-separated IP addresses
  *   SOCKS_PORT       1..65535, default 1080
  *   UDP_PORT_COUNT   1..1024, default 32
+ *   UDP_PORT_LAST    last UDP relay port; when set without UDP_PORT_COUNT the
+ *                    count is derived (SOCKS_PORT..UDP_PORT_LAST), when set
+ *                    with it both must describe the same range
  *   SOCKS_UDP_ADDR   address announced in UDP ASSOCIATE replies
  *   SOCKS_USER       } set together, at most 255 bytes of UTF-8 without
  *   SOCKS_PASS       } control characters; or SOCKS_USER_FILE / SOCKS_PASS_FILE
@@ -63,6 +66,7 @@ typedef enum ws_endpoint_mode {
 #define WS_ZT_JWT_MAX 8192
 #define WS_SOCKS_CRED_MAX 256 /* RFC 1929: at most 255 bytes */
 #define WS_CONFIG_MAX_DNS 16
+#define WS_CONFIG_MAX_UDP_PORTS 1024 /* UDP_PORT_COUNT's upper bound */
 #define WS_CONFIG_SOURCE_MAX (WS_ZT_TEAM_MAX + 16)
 
 /* Recommended size of the err buffer for ws_config_load (several lines). */
@@ -74,7 +78,7 @@ typedef enum ws_endpoint_mode {
 #define WS_DEFAULT_DATA_DIR "/data"
 #define WS_DEFAULT_HEV_BIN "/usr/local/bin/hev-socks5-server"
 
-/* Every runtime setting (Go: config.Config). */
+/* Every runtime setting. */
 typedef struct ws_config {
     ws_mode_t mode;
     char license[WS_LICENSE_MAX]; /* secret */
@@ -113,7 +117,7 @@ void ws_config_init(ws_config_t *cfg);
 
 /*
  * Reads the configuration from the environment. Returns 0, or -1 with
- * every problem found written to err, one per line (Go: errors.Join) -
+ * every problem found written to err, one per line -
  * main() prints it after "configuration error:" and exits with status 2.
  * On failure *cfg is wiped. The messages never contain SOCKS_USER,
  * SOCKS_PASS or the content of any secret.

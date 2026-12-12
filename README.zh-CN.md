@@ -67,27 +67,35 @@ curl -x socks5h://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace
 
 输出中应包含 `warp=on`。身份保存在 `./data`，请保留该目录，避免每次启动都注册新设备。
 
+如果自行创建 `./data`，请保持其属主为 root（`sudo chown root: data`）：容器不具备 `CAP_DAC_OVERRIDE`，
+无法写入属于其他用户的目录。
+
 ## 配置
 
-在 `.env` 中设置。敏感项也支持 `*_FILE` 形式（Docker secrets）。
+在 `.env` 中设置。`ZT_CLIENT_ID`、`ZT_CLIENT_SECRET`、`ZT_JWT`、`SOCKS_USER` 与 `SOCKS_PASS` 也支持
+`*_FILE` 形式（Docker secrets）。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `BIND_IP` | `127.0.0.1` | 端口发布到宿主机的地址（见[对外提供代理](#对外提供代理)） |
 | `SOCKS_PORT` | `1080` | SOCKS5 端口（TCP），也是第一个 UDP 中继端口 |
-| `UDP_PORT_COUNT` / `UDP_PORT_LAST` | `32` / `1111` | UDP 中继端口 `SOCKS_PORT`..`UDP_PORT_LAST`，两者需保持一致 |
+| `UDP_PORT_LAST` | `1111` | 最后一个 UDP 中继端口：中继端口为 `SOCKS_PORT`..`UDP_PORT_LAST`（最多 1024 个） |
+| `UDP_PORT_COUNT` | 自动推算 | 可选；若设置，与 `UDP_PORT_LAST` 不一致时拒绝启动 |
 | `SOCKS_USER` / `SOCKS_PASS` | | 启用用户名/密码认证 |
 | `WARP_MODE` | `consumer` | `consumer` 或 `zerotrust` |
-| `WARP_LICENSE` | | WARP+ 授权码（consumer） |
+| `WARP_LICENSE` | | WARP+ 授权码（consumer）；启动时自动绑定 |
 | `ZT_TEAM` | | Zero Trust 团队名 |
 | `ZT_CLIENT_ID` / `ZT_CLIENT_SECRET` | | Zero Trust service token |
+| `ZT_JWT` | | 一次性 Access JWT，可代替 service token（无法自行重新注册） |
 | `WARP_EGRESS` | `auto` | `auto`（IPv4 + IPv6）、`ipv4` 或 `ipv6` |
 | `WARP_ENDPOINT` | `auto` | `auto`、`v4`、`v6` 或固定的 `IP:端口` |
 | `WARP_MTU` | `1280` | 隧道 MTU；`1420` 可能略快 |
 | `WARP_DNS` | Cloudflare | SOCKS 域名解析使用的 DNS，逗号分隔（经 WARP 查询） |
+| `WARP_RESERVED` | `on` | 像官方客户端一样把 client ID 写入 WireGuard 保留字节 |
+| `SOCKS_WORKERS` | `0` | hev 工作线程数；`0` = min(CPU 数, 4) |
 | `LOG_LEVEL` | `info` | `debug`、`info`、`warn` 或 `error` |
 
-UDP：每个 UDP 中继端口同一时间只承载同一客户端 IP 的一个关联，因此 `UDP_PORT_COUNT` 即每个客户端可同时使用的
+UDP：每个 UDP 中继端口同一时间只承载同一客户端 IP 的一个关联，因此中继端口数即每个客户端可同时使用的
 UDP 关联数。宿主机与容器的端口号必须相同。
 
 ## Zero Trust
@@ -150,12 +158,18 @@ Device profile 中的设置（Split tunnels、Local domain fallback、Service mo
 ## 命令
 
 ```sh
-docker exec warpsocks warpsocks status        # 注册信息、隧道、IPv4/IPv6 出口
+docker exec warpsocks warpsocks status        # 注册信息、隧道、IPv4/IPv6 出口；异常时退出码为 1
+docker exec warpsocks warpsocks status --json # 同上，JSON 格式（便于脚本与监控）
 docker exec warpsocks warpsocks healthcheck   # 握手 + 经 SOCKS5 的 TCP 与 UDP
 docker exec warpsocks warpsocks diag          # 网卡、路由规则、路由、nftables、WireGuard
-docker exec warpsocks warpsocks license <key> # 绑定 WARP+ 授权码
+docker exec warpsocks warpsocks register      # 尚无身份时立即注册
+docker exec -i warpsocks warpsocks license - < key.txt  # 绑定 WARP+ 授权码（从标准输入读取）
 docker exec warpsocks warpsocks unregister    # 在 Cloudflare 删除设备
+docker exec warpsocks warpsocks version
 ```
+
+`license <key>` 依然可用，但授权码会留在 shell 历史中；直接设置 `WARP_LICENSE` 更简单。
+`unregister` 之后，运行中的服务会在下一次健康检查时注册新设备；如需彻底停用，请停止容器（`docker compose down`）。
 
 ## 性能
 
@@ -183,7 +197,7 @@ xychart-beta
     bar [22.6, 26.3, 17.3]
 ```
 
-| | warpsocks | warp-docker |
+| | warpsocks v0.1.x | warp-docker |
 |---|---|---|
 | 镜像下载体积（amd64，压缩后） | **5.1 MB** | 386.4 MB |
 | 内存：空闲 / 4 路下载 / 1000 个连接 | **5.1 / 10.4 / 23.3 MiB** | 78.2 / 84.0 / 145.0 MiB |
