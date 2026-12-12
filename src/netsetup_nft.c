@@ -1,9 +1,9 @@
 /*
- * netsetup_nft.c - the nf_tables rules that rewrite WARP's reserved bytes
- * (the Go version's nft.go), spoken directly over nfnetlink.
+ * netsetup_nft.c - the nf_tables rules that rewrite WARP's reserved bytes,
+ * spoken directly over nfnetlink.
  *
- * Unlike the Go version, which deleted the table and then created it
- * again, an endpoint switch replaces the rules inside one batch. The
+ * An endpoint switch replaces the rules inside one batch instead of
+ * deleting the table and creating it again. The
  * kernel commits a batch as a single transaction, so there is no moment in
  * which packets pass without the rewrite.
  *
@@ -335,7 +335,7 @@ int ws_nft_apply(const ws_endpoint_t *ep, bool has_reserved, const uint8_t reser
     int kerr = 0, rc;
 
     if (!has_reserved) {
-        (void)ws_nft_delete(NULL, 0); /* like the Go version: best effort */
+        (void)ws_nft_delete(NULL, 0); /* best effort */
         return WS_OK;
     }
     if (ep == NULL || reserved == NULL) {
@@ -349,7 +349,7 @@ int ws_nft_apply(const ws_endpoint_t *ep, bool has_reserved, const uint8_t reser
         /*
          * A table of that name with other chains (not ours) is in the way:
          * the kernel refuses to change the hook of an existing chain.
-         * Start from nothing, as the Go version always did.
+         * Start from nothing.
          */
         int del_err = 0;
 

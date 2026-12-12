@@ -23,7 +23,8 @@ import re
 import sys
 
 ALLOWED_DOCKERIGNORE = {"!Makefile", "!include/", "!src/"}
-REQUIRED_CAP_ADD = {"NET_ADMIN", "CHOWN", "SETUID", "SETGID", "KILL", "DAC_OVERRIDE"}
+REQUIRED_CAP_ADD = {"NET_ADMIN", "CHOWN", "SETUID", "SETGID", "KILL"}
+MAX_UDP_PORTS = 1024  # UDP_PORT_COUNT's upper bound in src/config.c
 SHA40 = re.compile(r"[0-9a-f]{40}")
 LOOPBACK = "127.0.0.1"
 
@@ -244,20 +245,42 @@ def _check_ports(items):
     return errs
 
 
+def _udp_range_errs(where, port, last, count):
+    """The relay range SOCKS_PORT..UDP_PORT_LAST, and UDP_PORT_COUNT when it is given."""
+    errs = []
+    if not port <= last <= 65535 or last - port + 1 > MAX_UDP_PORTS:
+        errs.append(
+            "%s: UDP_PORT_LAST (%d) must be in SOCKS_PORT..SOCKS_PORT + %d (%d..%d)"
+            % (where, last, MAX_UDP_PORTS - 1, port, min(port + MAX_UDP_PORTS - 1, 65535))
+        )
+    if count is not None and last != port + count - 1:
+        errs.append(
+            "%s: UDP_PORT_LAST (%d) != SOCKS_PORT + UDP_PORT_COUNT - 1 (%d)" % (where, last, port + count - 1)
+        )
+    return errs
+
+
 def _check_compose_defaults(compose):
-    """The ${VAR:-default} values in compose.yaml obey the same range identity as .env.example."""
+    """
+    The ${VAR:-default} values in compose.yaml describe one valid relay range,
+    and the container learns UDP_PORT_LAST, so it can derive UDP_PORT_COUNT
+    from the range that is actually published (a numeric UDP_PORT_COUNT
+    default would silently disagree once UDP_PORT_LAST is changed).
+    """
     d = {}
-    for name in ("SOCKS_PORT", "UDP_PORT_LAST", "UDP_PORT_COUNT"):
-        m = re.search(r"\$\{" + name + r":?-([0-9]+)\}", compose)
-        if not m:
+    for name in ("SOCKS_PORT", "UDP_PORT_LAST"):
+        values = set(re.findall(r"\$\{" + name + r":?-([0-9]+)\}", compose))
+        if not values:
             return ["compose.yaml: no numeric default for ${%s:-...}" % name]
-        d[name] = int(m.group(1))
-    if d["UDP_PORT_LAST"] != d["SOCKS_PORT"] + d["UDP_PORT_COUNT"] - 1:
-        return [
-            "compose.yaml defaults: UDP_PORT_LAST (%d) != SOCKS_PORT + UDP_PORT_COUNT - 1 (%d)"
-            % (d["UDP_PORT_LAST"], d["SOCKS_PORT"] + d["UDP_PORT_COUNT"] - 1)
-        ]
-    return []
+        if len(values) != 1:
+            return ["compose.yaml: the defaults of ${%s:-...} disagree: %s" % (name, sorted(values))]
+        d[name] = int(values.pop())
+    errs = _udp_range_errs("compose.yaml defaults", d["SOCKS_PORT"], d["UDP_PORT_LAST"], None)
+    if not re.search(r"^\s+UDP_PORT_LAST:\s*\$\{UDP_PORT_LAST:?-[0-9]+\}\s*$", compose, re.M):
+        errs.append("compose.yaml: environment must pass UDP_PORT_LAST: ${UDP_PORT_LAST:-...} to the container")
+    if re.search(r"\$\{UDP_PORT_COUNT:?-[0-9]+\}", compose):
+        errs.append("compose.yaml: UDP_PORT_COUNT must not have a numeric default; it is derived from UDP_PORT_LAST")
+    return errs
 
 
 def _check_env(env_example):
@@ -267,15 +290,11 @@ def _check_env(env_example):
         if env.get("BIND_IP") != LOOPBACK:
             errs.append(".env.example: BIND_IP must default to %s, got %r" % (LOOPBACK, env.get("BIND_IP")))
         port = as_port(env.get("SOCKS_PORT"), ".env.example SOCKS_PORT")
-        count = as_port(env.get("UDP_PORT_COUNT"), ".env.example UDP_PORT_COUNT")
         last = as_port(env.get("UDP_PORT_LAST"), ".env.example UDP_PORT_LAST")
-        if last != port + count - 1:
-            errs.append(
-                ".env.example: UDP_PORT_LAST (%d) != SOCKS_PORT + UDP_PORT_COUNT - 1 (%d)"
-                % (last, port + count - 1)
-            )
-        if not 0 < last <= 65535:
-            errs.append(".env.example: UDP_PORT_LAST %d out of range" % last)
+        count = None
+        if "UDP_PORT_COUNT" in env:
+            count = as_port(env["UDP_PORT_COUNT"], ".env.example UDP_PORT_COUNT")
+        errs += _udp_range_errs(".env.example", port, last, count)
     except Policy as e:
         errs.append(str(e))
     return errs
@@ -387,6 +406,7 @@ def self_test(inp):
         ("compose: cap_drop ALL removed", "compose", with_(inp, "compose", sub_re(r"^(\s*)- ALL$", r"\1- NET_RAW")), "cap_drop"),
         ("compose: cap_drop missing", "compose", with_(inp, "compose", sub_re(r"^\s*cap_drop:\s*$", "    drop_caps:")), "cap_drop"),
         ("compose: cap_add extra SYS_ADMIN", "compose", with_(inp, "compose", sub1("      - KILL\n", "      - KILL\n      - SYS_ADMIN\n")), "cap_add"),
+        ("compose: cap_add DAC_OVERRIDE back", "compose", with_(inp, "compose", sub1("      - KILL\n", "      - KILL\n      - DAC_OVERRIDE\n")), "cap_add"),
         ("compose: cap_add missing KILL", "compose", with_(inp, "compose", sub1("      - KILL\n", "")), "cap_add"),
         ("compose: cap_add duplicate", "compose", with_(inp, "compose", sub1("      - KILL\n", "      - KILL\n      - KILL\n")), "cap_add"),
         ("compose: no-new-privileges off", "compose", with_(inp, "compose", sub1("no-new-privileges:true", "no-new-privileges:false")), "no-new-privileges"),
@@ -400,10 +420,14 @@ def self_test(inp):
         ("compose: tcp missing", "compose", with_(inp, "compose", sub_re(r'^.*/tcp".*$', "")), "missing tcp"),
         ("compose: udp bind IP differs", "compose", with_(inp, "compose", sub1('"${BIND_IP:-127.0.0.1}:${SOCKS_PORT:-1080}-', '"${OTHER_IP:-127.0.0.1}:${SOCKS_PORT:-1080}-')), "bind-IP"),
         ("compose: udp range start != tcp", "compose", with_(inp, "compose", lambda t: t.replace("${SOCKS_PORT:-1080}-${UDP_PORT_LAST:-1111}:${SOCKS_PORT:-1080}-${UDP_PORT_LAST:-1111}", "1081-${UDP_PORT_LAST:-1111}:1081-${UDP_PORT_LAST:-1111}")), "must start"),
-        ("compose: default range identity broken", "compose", with_(inp, "compose", lambda t: t.replace("${UDP_PORT_LAST:-1111}", "${UDP_PORT_LAST:-1112}")), "defaults"),
-        ("env: UDP_PORT_LAST off by one", "compose", with_(inp, "env", sub_re(r"^UDP_PORT_LAST=\d+$", "UDP_PORT_LAST=1112")), "UDP_PORT_LAST"),
-        ("env: UDP_PORT_COUNT changed", "compose", with_(inp, "env", sub_re(r"^UDP_PORT_COUNT=\d+$", "UDP_PORT_COUNT=33")), "UDP_PORT_LAST"),
-        ("env: SOCKS_PORT changed", "compose", with_(inp, "env", sub_re(r"^SOCKS_PORT=\d+$", "SOCKS_PORT=1081")), "UDP_PORT_LAST"),
+        ("compose: UDP_PORT_LAST defaults disagree", "compose", with_(inp, "compose", sub1("UDP_PORT_LAST: ${UDP_PORT_LAST:-1111}", "UDP_PORT_LAST: ${UDP_PORT_LAST:-1112}")), "disagree"),
+        ("compose: default range too wide", "compose", with_(inp, "compose", lambda t: t.replace("${UDP_PORT_LAST:-1111}", "${UDP_PORT_LAST:-2104}")), "defaults"),
+        ("compose: UDP_PORT_LAST not passed", "compose", with_(inp, "compose", sub_re(r"^\s+UDP_PORT_LAST:.*$", "")), "environment must pass"),
+        ("compose: UDP_PORT_COUNT numeric default", "compose", with_(inp, "compose", sub1("${UDP_PORT_COUNT:-}", "${UDP_PORT_COUNT:-32}")), "derived"),
+        ("env: UDP_PORT_LAST below SOCKS_PORT", "compose", with_(inp, "env", sub_re(r"^UDP_PORT_LAST=\d+$", "UDP_PORT_LAST=1079")), "UDP_PORT_LAST"),
+        ("env: UDP range over 1024 ports", "compose", with_(inp, "env", sub_re(r"^UDP_PORT_LAST=\d+$", "UDP_PORT_LAST=2104")), "UDP_PORT_LAST"),
+        ("env: UDP_PORT_COUNT inconsistent", "compose", with_(inp, "env", lambda t: t + "UDP_PORT_COUNT=33\n"), "UDP_PORT_COUNT"),
+        ("env: SOCKS_PORT above UDP_PORT_LAST", "compose", with_(inp, "env", sub_re(r"^SOCKS_PORT=\d+$", "SOCKS_PORT=2000")), "UDP_PORT_LAST"),
         ("env: SOCKS_PORT not numeric", "compose", with_(inp, "env", sub_re(r"^SOCKS_PORT=\d+$", "SOCKS_PORT=abc")), "not a number"),
         ("env: UDP_PORT_LAST missing", "compose", with_(inp, "env", sub_re(r"^UDP_PORT_LAST=\d+$", "")), "not a number"),
         ("env: BIND_IP 0.0.0.0", "compose", with_(inp, "env", sub_re(r"^BIND_IP=.*$", "BIND_IP=0.0.0.0")), "BIND_IP"),

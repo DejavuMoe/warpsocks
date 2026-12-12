@@ -1,7 +1,7 @@
 /*
  * ws_health.h - end-to-end probes through the SOCKS5 server.
  *
- * Port of the Go version's internal/health: a minimal SOCKS5 client
+ * A minimal SOCKS5 client
  * (RFC 1928 / RFC 1929) with CONNECT and UDP ASSOCIATE.
  *
  *   src/health.c        everything except ws_prober_trace: no OpenSSL.

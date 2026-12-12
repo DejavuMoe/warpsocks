@@ -743,7 +743,7 @@ TEST(params_free_wipes_everything) {
     ws_net_params_free(NULL); /* allowed */
 }
 
-TEST(format_ipnet_matches_go) {
+TEST(format_ipnet) {
     static const uint8_t v4[4] = {172, 16, 0, 2};
     static const uint8_t ll[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
     static const uint8_t zero[16] = {0};
@@ -753,7 +753,7 @@ TEST(format_ipnet_matches_go) {
     ws_net_format_ipnet(v4, 4, 32, buf, sizeof buf);
     CHECK_STR(buf, "172.16.0.2/32");
     ws_net_format_ipnet(v4, 4, 12, buf, sizeof buf);
-    CHECK_STR(buf, "172.16.0.2/12"); /* Go prints the address as it is, not the network */
+    CHECK_STR(buf, "172.16.0.2/12"); /* the address as it is, not the network */
     ws_net_format_ipnet(zero, 4, 0, buf, sizeof buf);
     CHECK_STR(buf, "0.0.0.0/0");
     ws_net_format_ipnet(zero, 16, 0, buf, sizeof buf);
@@ -762,20 +762,20 @@ TEST(format_ipnet_matches_go) {
     CHECK_STR(buf, "fe80::1/64");
     ws_net_format_ipnet(ll, 16, 128, buf, sizeof buf);
     CHECK_STR(buf, "fe80::1/128");
-    /* Go's net.IPNet prints an IPv4-mapped network as IPv4 when the mask covers ::ffff:0:0/96. */
+    /* An IPv4-mapped network prints as IPv4 when the mask covers ::ffff:0:0/96. */
     ws_net_format_ipnet(mapped, 16, 104, buf, sizeof buf);
     CHECK_STR(buf, "10.0.0.0/8");
     ws_net_format_ipnet(mapped, 16, 64, buf, sizeof buf);
-    CHECK_STR(buf, "<nil>");
-    /* What Go cannot print. */
+    CHECK_STR(buf, "none");
+    /* What has no text form. */
     ws_net_format_ipnet(v4, 4, 33, buf, sizeof buf);
-    CHECK_STR(buf, "<nil>");
+    CHECK_STR(buf, "none");
     ws_net_format_ipnet(ll, 16, 129, buf, sizeof buf);
-    CHECK_STR(buf, "<nil>");
+    CHECK_STR(buf, "none");
     ws_net_format_ipnet(v4, 3, 8, buf, sizeof buf);
-    CHECK_STR(buf, "<nil>");
+    CHECK_STR(buf, "none");
     ws_net_format_ipnet(NULL, 4, 8, buf, sizeof buf);
-    CHECK_STR(buf, "<nil>");
+    CHECK_STR(buf, "none");
     ws_net_format_ipnet(v4, 4, 32, buf, 0); /* no room: untouched, no crash */
 }
 
@@ -2885,7 +2885,7 @@ TEST(live_queries) {
     p = strstr(q, "\n== routes v6 (main + 51820)\n");
     REQUIRE(p != NULL);
     CHECK(text[strlen(text) - 1] == '\n');
-    CHECK(strstr(text, "<nil>/") == NULL);
+    CHECK(strstr(text, "none/") == NULL);
     CHECK(strstr(text, "(null)") == NULL);
     /* The kernel's own first rule: priority 0, the local table. */
     CHECK(strstr(text, "\n0: lookup 255\n") != NULL);
@@ -3195,10 +3195,10 @@ TEST(kernel_apply_set_endpoint_teardown) {
     CHECK_INT(count_substr(text, "\n90: from 10.123.0.2/32 lookup 254\n"), 1);
     CHECK_INT(count_substr(text, "\n100: uidrange 65532-65532 lookup 51820\n"), ws_net_ipv6_available() ? 2 : 1);
     CHECK_INT(count_substr(text, "\n90: from fd00:123::2/128 lookup 254\n"), ws_net_ipv6_available() ? 1 : 0);
-    (void)snprintf(line, sizeof line, "\ntable=51820 dst=0.0.0.0/0 dev=%u gw=<nil>\n", if_nametoindex("wg0"));
+    (void)snprintf(line, sizeof line, "\ntable=51820 dst=0.0.0.0/0 dev=%u gw=none\n", if_nametoindex("wg0"));
     CHECK_INT(count_substr(text, line), 1);
     if (v6) {
-        (void)snprintf(line, sizeof line, "\ntable=51820 dst=::/0 dev=%u gw=<nil>\n", if_nametoindex("wg0"));
+        (void)snprintf(line, sizeof line, "\ntable=51820 dst=::/0 dev=%u gw=none\n", if_nametoindex("wg0"));
         CHECK_INT(count_substr(text, line), 1);
     } else if (ws_net_ipv6_available()) {
         CHECK_INT(count_substr(text, "\ntable=51820 unreachable dst=::/0 dev="), 1);

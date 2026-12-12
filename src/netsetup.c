@@ -3,14 +3,12 @@
  * that sends the SOCKS server's traffic into it, resolv.conf, and the
  * queries behind `warpsocks status` and `warpsocks diag`.
  *
- * A port of the Go version's internal/netsetup/netsetup.go on plain
- * rtnetlink (the Go version used vishvananda/netlink). The requests carry
- * the same fields that library sent, so the kernel ends up in the same
- * state. WireGuard is in netsetup_wg.c and nf_tables in netsetup_nft.c.
+ * Plain rtnetlink, no library: the requests carry the fields the kernel
+ * needs and nothing else. WireGuard is in netsetup_wg.c and nf_tables in
+ * netsetup_nft.c.
  *
- * One thing the Go version did not have: the fail-closed rule at
- * WS_PRIO_GUARD (netsetup_priv.h), which keeps the SOCKS server's traffic
- * out of the main table while the tunnel is being rebuilt.
+ * The fail-closed rule at WS_PRIO_GUARD (netsetup_priv.h) keeps the SOCKS
+ * server's traffic out of the main table while the tunnel is being rebuilt.
  */
 #include "netsetup_priv.h"
 
@@ -157,27 +155,27 @@ void ws_net_format_ipnet(const uint8_t *ip, size_t n, unsigned ones, char *buf, 
         a = ws_ip_from_v6(ip);
         bits = 128;
         if (ws_ip_is_v4(&a)) {
-            /* Go prints an IPv4-mapped network as IPv4, if the mask covers the mapping prefix. */
+            /* An IPv4-mapped network prints as IPv4 when the mask covers the mapping prefix. */
             if (ones < 96 || ones > 128) {
-                (void)ws_str_copy(buf, cap, "<nil>");
+                (void)ws_str_copy(buf, cap, "none");
                 return;
             }
             ones -= 96;
             bits = 32;
         }
     } else {
-        (void)ws_str_copy(buf, cap, "<nil>");
+        (void)ws_str_copy(buf, cap, "none");
         return;
     }
     if (ones > bits || ws_ip_format(&a, text, sizeof text) != 0) {
-        (void)ws_str_copy(buf, cap, "<nil>");
+        (void)ws_str_copy(buf, cap, "none");
         return;
     }
     (void)snprintf(buf, cap, "%s/%u", text, ones);
 }
 
-/* Go's net.IP.String() for the 4 or 16 bytes of a netlink attribute. */
-static void format_go_ip(const uint8_t *ip, size_t n, char *buf, size_t cap) {
+/* The text form of the 4 or 16 bytes of a netlink address attribute; "none" otherwise. */
+static void format_attr_ip(const uint8_t *ip, size_t n, char *buf, size_t cap) {
     ws_ip_t a;
 
     if (n == 4) {
@@ -185,11 +183,11 @@ static void format_go_ip(const uint8_t *ip, size_t n, char *buf, size_t cap) {
     } else if (n == 16) {
         a = ws_ip_from_v6(ip);
     } else {
-        (void)ws_str_copy(buf, cap, "<nil>");
+        (void)ws_str_copy(buf, cap, "none");
         return;
     }
     if (ws_ip_format(&a, buf, cap) != 0) {
-        (void)ws_str_copy(buf, cap, "<nil>");
+        (void)ws_str_copy(buf, cap, "none");
     }
 }
 
@@ -885,7 +883,7 @@ typedef struct rule_info {
     uint32_t priority; /* the kernel omits FRA_PRIORITY for priority 0 */
     bool has_src;
     uint8_t src[16];
-    size_t src_n; /* 4 or 16; 0 for a length Go could not print */
+    size_t src_n; /* 4 or 16; 0 for a length that has no address form */
     bool has_uid;
     uint32_t uid_start;
     uint32_t uid_end;
@@ -990,7 +988,7 @@ static bool parse_route(const uint8_t *p, size_t len, route_info_t *out) {
     return rc == 0;
 }
 
-/* Whether a dumped route is one the Go version's RouteListFiltered returned for the table. */
+/* Whether a dumped route belongs to the table (and family) asked for. */
 static bool route_in_table(const route_info_t *r, uint8_t family, uint32_t table) {
     return r->hdr.rtm_family == family && (r->hdr.rtm_flags & RTM_F_CLONED) == 0 && r->table == table;
 }
@@ -1332,18 +1330,18 @@ static int setup_routes(ws_net_t *n, int index, const ws_net_params_t *p, char *
     return WS_OK;
 }
 
-/* "rule {Priority:90 Family:4 Src:172.17.0.2/32 UID:false Table:254}", Go's %+v of a ruleSpec. */
+/* "rule prio=90 family=4 src=172.17.0.2/32 uid=false table=254" for a failed rule. */
 static int rule_error(const ws_rule_spec_t *rs, char *err, size_t err_cap) {
     char src[WS_IP_STR_MAX + 8];
     const uint8_t *bytes;
     size_t n;
 
-    (void)ws_str_copy(src, sizeof src, "invalid Prefix");
+    (void)ws_str_copy(src, sizeof src, "none");
     if (rs->has_src && (bytes = ip_bytes(&rs->src, &n)) != NULL) {
         ws_net_format_ipnet(bytes, n, rs->src_prefix_len, src, sizeof src);
     }
-    return ws_err_prefix(err, err_cap, "rule {Priority:%d Family:%d Src:%s UID:%s Table:%d}", rs->priority,
-                         rs->family, src, ws_bool_str(rs->uid), rs->table);
+    return ws_err_prefix(err, err_cap, "rule prio=%d family=%d src=%s uid=%s table=%d", rs->priority, rs->family,
+                         src, ws_bool_str(rs->uid), rs->table);
 }
 
 /*
@@ -1374,8 +1372,8 @@ static int setup_guard(ws_net_t *n, char *err, size_t err_cap) {
                 }
                 continue;
             }
-            return ws_err_prefix(err, err_cap, "fail-closed rule {Priority:%d Family:%d UID:true prohibit}",
-                                 WS_PRIO_GUARD, family);
+            return ws_err_prefix(err, err_cap, "fail-closed rule prio=%d family=%d uid=true prohibit", WS_PRIO_GUARD,
+                                 family);
         }
     }
     return WS_OK;
@@ -1757,7 +1755,7 @@ bool ws_net_has_default_route(int family) {
 
 /* ================================================================== diag */
 
-/* Go: netlink.Link.Type(). The kernel's kind, except for two names the Go library chose itself. */
+/* The kernel's link kind; "device" when it reports none, "tuntap" for "tun". */
 static const char *link_type(const link_info_t *l) {
     if (l->kind[0] == '\0') {
         return "device";
@@ -1768,7 +1766,6 @@ static const char *link_type(const link_info_t *l) {
     return l->kind;
 }
 
-/* Go: netlink.LinkOperState.String(). */
 static const char *operstate_str(uint8_t state) {
     switch (state) {
     case 1: /* IF_OPER_NOTPRESENT */
@@ -1896,7 +1893,7 @@ static void diag_routes(ws_nl_sock_t *rt, uint8_t family, FILE *out) {
                     continue;
                 }
                 ws_net_format_ipnet(dst_ip, dst_n, r.hdr.rtm_dst_len, dst, sizeof dst);
-                format_go_ip(r.gw, r.gw_n, gw, sizeof gw);
+                format_attr_ip(r.gw, r.gw_n, gw, sizeof gw);
                 (void)fprintf(out, "table=%" PRIu32 "%s dst=%s dev=%" PRIu32 " gw=%s\n", r.table,
                               r.hdr.rtm_type == RTN_UNREACHABLE ? " unreachable" : "", dst, r.oif, gw);
             }
@@ -1917,7 +1914,7 @@ int ws_net_diag_dump(FILE *out) {
     if (out == NULL) {
         return WS_ERR;
     }
-    /* Like the Go version, a section that cannot be read is printed empty. */
+    /* A section that cannot be read is printed empty. */
     have = ws_nl_open(&rt, NETLINK_ROUTE, NULL, 0) == 0;
     (void)fputs("== links\n", out);
     if (have) {

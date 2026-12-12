@@ -1,7 +1,6 @@
 /*
  * app_cli.c - the one-shot commands: healthcheck, status, register,
- * license, unregister and diag (Go: internal/app/cli.go and the command
- * functions of cmd/warpsocks/main.go).
+ * license, unregister and diag.
  */
 #include "ws_app.h"
 #include "ws_app_util.h"
@@ -22,102 +21,31 @@
 #include "ws_netsetup.h"
 #include "ws_watchdog.h"
 
-#define NS_PER_SEC INT64_C(1000000000)
+
 #define RESOLV_CONF_MAX ((size_t)1 << 20)
 #define HEV_CONF_MAX ((size_t)1 << 20)
 
 /* ----------------------------------------------------------------- helpers */
 
-/* Go: localProber. */
-static int local_prober(const ws_config_t *cfg, ws_prober_t *p, char *err, size_t err_cap) {
-    ws_ip_t addrs[WS_NET_MAX_LOCAL_ADDRS], host;
-    size_t n = 0;
-
-    memset(p, 0, sizeof *p);
-    if (ws_net_local_addrs(addrs, WS_NET_MAX_LOCAL_ADDRS, &n, err, err_cap) != 0) {
-        return WS_ERR;
+/* RFC 3339 in UTC, the number of seconds when it cannot be formatted. */
+static void time_str(int64_t epoch_sec, char *buf, size_t cap) {
+    if (ws_time_format_rfc3339(epoch_sec, buf, cap) != 0) {
+        (void)snprintf(buf, cap, "%" PRId64, epoch_sec);
     }
-    host = ws_pick_udp_listen(addrs, n);
-    if (!ws_ip_is_valid(&host)) {
-        (void)ws_ip_parse("127.0.0.1", &host);
-    }
-    if (ws_ip_format(&host, p->host, sizeof p->host) != 0) {
-        return ws_err_set(err, err_cap, "format prober address");
-    }
-    p->port = (uint16_t)cfg->socks_port;
-    if (ws_str_copy(p->user, sizeof p->user, cfg->socks_user) != 0 ||
-        ws_str_copy(p->pass, sizeof p->pass, cfg->socks_pass) != 0) {
-        ws_prober_free(p);
-        return ws_err_set(err, err_cap, "SOCKS credentials too long");
-    }
-    return WS_OK;
 }
 
-static int64_t handshake_ns(const ws_wg_peer_stats_t *st) {
-    int64_t ns;
-
-    if (__builtin_mul_overflow(st->last_handshake_sec, NS_PER_SEC, &ns) ||
-        __builtin_add_overflow(ns, st->last_handshake_nsec, &ns)) {
-        return st->last_handshake_sec < 0 ? INT64_MIN : INT64_MAX;
-    }
-    return ns;
-}
-
-static bool handshake_never(const ws_wg_peer_stats_t *st) {
-    return st->last_handshake_sec == 0 && st->last_handshake_nsec == 0;
-}
-
-/* a - b saturated (Go: Time.Sub). */
-static int64_t sub_sat(int64_t a, int64_t b) {
-    int64_t r;
-
-    if (__builtin_sub_overflow(a, b, &r)) {
-        return b < 0 ? INT64_MAX : INT64_MIN;
-    }
-    return r;
-}
-
-/* Go's time.Time %v in UTC: "2026-11-29 12:00:00.5 +0000 UTC"; the zero time for "never". */
-static void go_time_string(const ws_wg_peer_stats_t *st, char *buf, size_t cap) {
-    char rfc[WS_RFC3339_MAX];
-    int64_t sec = st->last_handshake_sec;
-    int32_t nsec = (int32_t)st->last_handshake_nsec;
-    size_t n;
-
-    if (handshake_never(st)) {
-        sec = WS_TIME_GO_ZERO_SEC;
-        nsec = 0;
-    }
-    if (nsec < 0 || nsec >= 1000000000 || ws_time_format_rfc3339_ns(sec, nsec, rfc, sizeof rfc) != 0) {
-        (void)snprintf(buf, cap, "%" PRId64 ".%09" PRId32 " +0000 UTC", sec, nsec);
+/* The last handshake for messages: RFC 3339, or "never". */
+static void handshake_str(const ws_wg_peer_stats_t *st, char *buf, size_t cap) {
+    if (ws_handshake_never(st)) {
+        (void)ws_str_copy(buf, cap, "never");
         return;
     }
-    n = strlen(rfc);
-    if (n > 11 && rfc[10] == 'T' && rfc[n - 1] == 'Z') {
-        rfc[10] = ' ';
-        rfc[n - 1] = '\0';
-    }
-    (void)snprintf(buf, cap, "%s +0000 UTC", rfc);
-}
-
-/* Go's Time.Format(time.RFC3339) of the handshake time (the zero time for "never"). */
-static void rfc3339_of(const ws_wg_peer_stats_t *st, char *buf, size_t cap) {
-    int64_t sec = handshake_never(st) ? WS_TIME_GO_ZERO_SEC : st->last_handshake_sec;
-
-    if (ws_time_format_rfc3339(sec, buf, cap) != 0) {
-        (void)snprintf(buf, cap, "%" PRId64, sec);
-    }
+    time_str(st->last_handshake_sec, buf, cap);
 }
 
 static void endpoint_str(const ws_wg_peer_stats_t *st, char *buf, size_t cap) {
     if (!st->has_endpoint || ws_endpoint_format(&st->endpoint, buf, cap) != 0) {
-        (void)ws_str_copy(buf, cap, "<nil>");
-    }
-}
-
-static void time_str(int64_t epoch_sec, char *buf, size_t cap) {
-    if (ws_time_format_rfc3339(epoch_sec, buf, cap) != 0) {
-        (void)snprintf(buf, cap, "%" PRId64, epoch_sec);
+        (void)ws_str_copy(buf, cap, "none");
     }
 }
 
@@ -135,15 +63,14 @@ int ws_app_healthcheck(const ws_config_t *cfg, const ws_stop_t *stop, FILE *out,
     if (ws_net_wg_stats(&st, err, err_cap) != 0) {
         return ws_err_prefix(err, err_cap, "wg0");
     }
-    if (handshake_never(&st) ||
-        sub_sat(ws_wall_now_ns(), handshake_ns(&st)) > (int64_t)WS_HANDSHAKE_MAX_AGE_SEC * NS_PER_SEC) {
-        char last[64];
+    if (ws_handshake_never(&st) || ws_handshake_age_sec(&st, ws_wall_now_ns()) > WS_HANDSHAKE_MAX_AGE_SEC) {
+        char last[WS_RFC3339_MAX + 24];
 
-        go_time_string(&st, last, sizeof last);
+        handshake_str(&st, last, sizeof last);
         return ws_err_set(err, err_cap, "wg0: no recent handshake (last %s)", last);
     }
 
-    if (local_prober(cfg, &p, err, err_cap) != 0) {
+    if (ws_local_prober(cfg, &p, err, err_cap) != 0) {
         return WS_ERR;
     }
     rc = ws_prober_trace(&p, WS_HEALTHCHECK_TRACE_HOST, deadline, stop, &t, err, err_cap);
@@ -173,51 +100,39 @@ int ws_app_healthcheck(const ws_config_t *cfg, const ws_stop_t *stop, FILE *out,
 
 /* ------------------------------------------------------------------ status */
 
-static void print_registration(FILE *out, const ws_identity_t *id) {
-    char created[WS_RFC3339_MAX + 24], refreshed[WS_RFC3339_MAX + 24];
-
-    fprintf(out, "registration: %s\n  device:       %s\n  account type: %s\n", id->source, id->device_id,
-            id->account.account_type);
-    if (id->license[0] != '\0') {
-        fputs("  license:      bound\n", out);
-    }
-    if (id->account.organization[0] != '\0') {
-        fprintf(out, "  organization: %s\n", id->account.organization);
-    }
-    time_str(id->created_at, created, sizeof created);
-    time_str(id->refreshed_at, refreshed, sizeof refreshed);
-    fprintf(out, "  tunnel addrs: %s %s\n  registered:   %s\n  refreshed:    %s\n", id->config.addr_v4,
-            id->config.addr_v6, created, refreshed);
+/* Copies the display fields of a registration; nothing secret. */
+static void status_registration(ws_status_t *s, const ws_identity_t *id) {
+    s->registered = true;
+    (void)ws_str_copy(s->source, sizeof s->source, id->source);
+    (void)ws_str_copy(s->device, sizeof s->device, id->device_id);
+    (void)ws_str_copy(s->account_type, sizeof s->account_type, id->account.account_type);
+    s->license_bound = id->license[0] != '\0';
+    (void)ws_str_copy(s->organization, sizeof s->organization, id->account.organization);
+    (void)ws_str_copy(s->addr_v4, sizeof s->addr_v4, id->config.addr_v4);
+    (void)ws_str_copy(s->addr_v6, sizeof s->addr_v6, id->config.addr_v6);
+    s->registered_at = id->created_at;
+    s->refreshed_at = id->refreshed_at;
 }
 
-/* time.Since(t).Round(time.Second).String() + " ago". */
-static void handshake_ago(const ws_wg_peer_stats_t *st, char *buf, size_t cap) {
-    int64_t d = sub_sat(ws_wall_now_ns(), handshake_ns(st)), secs;
-    uint64_t ad = d < 0 ? (uint64_t)(-(d + 1)) + 1u : (uint64_t)d, s;
-    char dur[64];
-
-    /* Round half away from zero, like Duration.Round. */
-    s = ad / (uint64_t)NS_PER_SEC + (ad % (uint64_t)NS_PER_SEC >= (uint64_t)NS_PER_SEC / 2 ? 1u : 0u);
-    secs = d < 0 ? -(int64_t)s : (int64_t)s;
-    if (ws_duration_format_sec(secs, dur, sizeof dur) != 0) {
-        (void)ws_str_copy(dur, sizeof dur, "?");
-    }
-    (void)snprintf(buf, cap, "%s ago", dur);
-}
-
-int ws_app_status(const ws_config_t *cfg, const ws_stop_t *stop, FILE *out, char *err, size_t err_cap) {
+/* Fills *s: registration, tunnel and a trace per egress family. */
+static int status_collect(const ws_config_t *cfg, const ws_stop_t *stop, ws_status_t *s, char *err, size_t err_cap) {
     static const struct {
         const char *name;
         const char *host;
     } targets[] = {{"ipv4", WS_PROBE_TARGET_V4}, {"ipv6", WS_PROBE_TARGET_V6}};
     ws_identity_t *id;
     ws_id_store_t store;
-    ws_wg_peer_stats_t st;
     ws_prober_t p;
     char e[WS_ERR_MAX];
     int64_t deadline;
     size_t i;
     int rc;
+
+    _Static_assert(sizeof targets / sizeof targets[0] == sizeof s->egress / sizeof s->egress[0],
+                   "one egress slot per probe target");
+    for (i = 0; i < sizeof targets / sizeof targets[0]; i++) {
+        s->egress[i].name = targets[i].name;
+    }
 
     if (ws_id_store_init(&store, cfg->data_dir) != 0) {
         return ws_err_set(err, err_cap, "identity store: data directory path too long");
@@ -227,59 +142,76 @@ int ws_app_status(const ws_config_t *cfg, const ws_stop_t *stop, FILE *out, char
         return ws_err_set(err, err_cap, "out of memory");
     }
     rc = ws_id_store_load(&store, id, err, err_cap);
-    if (rc < 0) {
-        ws_identity_free(id);
-        free(id);
-        return WS_ERR;
-    }
-    if (rc == 0) {
-        fputs("registration: none\n", out);
-    } else {
-        print_registration(out, id);
+    if (rc > 0) {
+        status_registration(s, id);
     }
     ws_identity_free(id);
     free(id);
-
-    memset(&st, 0, sizeof st);
-    e[0] = '\0';
-    if (ws_net_wg_stats(&st, e, sizeof e) == 0) {
-        char ep[WS_ENDPOINT_STR_MAX], ago[96], rx[32], tx[32];
-
-        endpoint_str(&st, ep, sizeof ep);
-        if (handshake_never(&st)) {
-            (void)ws_str_copy(ago, sizeof ago, "never");
-        } else {
-            handshake_ago(&st, ago, sizeof ago);
-        }
-        (void)ws_human_bytes(st.rx_bytes, rx, sizeof rx);
-        (void)ws_human_bytes(st.tx_bytes, tx, sizeof tx);
-        fprintf(out, "tunnel:\n  endpoint:  %s\n  handshake: %s\n  rx/tx:     %s / %s\n", ep, ago, rx, tx);
-    } else {
-        fprintf(out, "tunnel: %s\n", e);
-    }
-
-    if (local_prober(cfg, &p, err, err_cap) != 0) {
+    if (rc < 0) {
         return WS_ERR;
     }
-    deadline = ws_deadline_after_ms((int64_t)WS_STATUS_TIMEOUT_SEC * 1000);
-    fputs("egress:\n", out);
-    for (i = 0; i < sizeof targets / sizeof targets[0]; i++) {
-        ws_trace_t t;
 
-        e[0] = '\0';
-        rc = ws_prober_trace(&p, targets[i].host, deadline, stop, &t, e, sizeof e);
-        if (rc != WS_OK) {
-            char short_err[160];
-
-            ws_short_err(rc, e, short_err, sizeof short_err);
-            fprintf(out, "  %s: unavailable (%s)\n", targets[i].name, short_err);
-            continue;
+    /*
+     * Probe egress before reading wg0 stats so a freshly started tunnel
+     * whose first handshake is triggered by the trace does not report
+     * egress warp=on alongside "handshake: never" and "health: degraded".
+     */
+    e[0] = '\0';
+    if (ws_local_prober(cfg, &p, e, sizeof e) != 0) {
+        for (i = 0; i < sizeof targets / sizeof targets[0]; i++) {
+            ws_short_err(WS_ERR, e, s->egress[i].error, sizeof s->egress[i].error);
         }
-        fprintf(out, "  %s: %s warp=%s gateway=%s colo=%s loc=%s\n", targets[i].name, t.ip, t.warp, t.gateway,
-                t.colo, t.loc);
+    } else {
+        deadline = ws_deadline_after_ms((int64_t)WS_STATUS_TIMEOUT_SEC * 1000);
+        for (i = 0; i < sizeof targets / sizeof targets[0]; i++) {
+            e[0] = '\0';
+            rc = ws_prober_trace(&p, targets[i].host, deadline, stop, &s->egress[i].trace, e, sizeof e);
+            if (rc != WS_OK) {
+                ws_short_err(rc, e, s->egress[i].error, sizeof s->egress[i].error);
+                continue;
+            }
+            s->egress[i].ok = true;
+        }
+        ws_prober_free(&p);
     }
-    ws_prober_free(&p);
+
+    if (ws_net_wg_stats(&s->wg, s->tunnel_error, sizeof s->tunnel_error) == 0) {
+        s->tunnel_ok = true;
+        if (!ws_handshake_never(&s->wg)) {
+            s->handshake_age_sec = ws_handshake_age_sec(&s->wg, ws_wall_now_ns());
+        }
+    }
     return WS_OK;
+}
+
+int ws_app_status(const ws_config_t *cfg, const ws_stop_t *stop, bool json, FILE *out, bool *healthy, char *err,
+                  size_t err_cap) {
+    ws_status_t *s;
+    ws_buf_t text;
+    int rc;
+
+    if (healthy != NULL) {
+        *healthy = false;
+    }
+    s = calloc(1, sizeof *s);
+    if (s == NULL) {
+        return ws_err_set(err, err_cap, "out of memory");
+    }
+    rc = status_collect(cfg, stop, s, err, err_cap);
+    if (rc == WS_OK) {
+        ws_buf_init(&text, 0);
+        if ((json ? ws_status_render_json(s, &text) : ws_status_render_text(s, &text)) != 0) {
+            rc = ws_err_set(err, err_cap, "out of memory");
+        } else {
+            (void)fwrite(text.data, 1, text.len, out);
+            if (healthy != NULL) {
+                *healthy = ws_status_healthy(s, NULL, 0);
+            }
+        }
+        ws_buf_free(&text);
+    }
+    free(s);
+    return rc;
 }
 
 /* --------------------------------------------- register, license, unregister */
@@ -290,7 +222,7 @@ typedef struct cli_mgr {
     ws_timeout_t timer;
 } cli_mgr_t;
 
-/* NewManager under a timeout derived from stop. */
+/* Opens the identity manager under a timeout derived from stop. */
 static cli_mgr_t *cli_mgr_open(const ws_config_t *cfg, const ws_stop_t *stop, int timeout_sec, char *err,
                                size_t err_cap) {
     cli_mgr_t *c = calloc(1, sizeof *c);
@@ -378,7 +310,25 @@ int ws_app_unregister(const ws_config_t *cfg, const ws_stop_t *stop, FILE *out, 
     }
     rc = ws_id_manager_delete_reg(&c->mgr, &c->id, NULL, err, err_cap);
     if (rc == WS_OK) {
-        fprintf(out, "device %s deleted; restart the container to register a new one\n", c->id.device_id);
+        ws_wg_peer_stats_t st;
+        char e[WS_ERR_MAX];
+
+        /*
+         * wg0 only exists while the service runs in this namespace. Its
+         * watchdog will find the device gone and register a new one, which
+         * is fine for a fresh identity but not when the goal is to stop
+         * using WARP: say so instead of promising it takes a restart.
+         */
+        memset(&st, 0, sizeof st);
+        if (ws_net_wg_stats(&st, e, sizeof e) == 0) {
+            fprintf(out,
+                    "device %s deleted\n"
+                    "warpsocks is still running and registers a new device on its next health check;\n"
+                    "stop the container (docker compose down) to keep it unregistered\n",
+                    c->id.device_id);
+        } else {
+            fprintf(out, "device %s deleted; the next start registers a new one\n", c->id.device_id);
+        }
     }
     return cli_mgr_close(c, rc, err, err_cap);
 }
@@ -475,7 +425,7 @@ int ws_app_diag(FILE *out, char *err, size_t err_cap) {
         char ep[WS_ENDPOINT_STR_MAX], hs[WS_RFC3339_MAX + 24];
 
         endpoint_str(&st, ep, sizeof ep);
-        rfc3339_of(&st, hs, sizeof hs);
+        handshake_str(&st, hs, sizeof hs);
         fprintf(out, "endpoint=%s handshake=%s rx=%" PRId64 " tx=%" PRId64 "\n", ep, hs, st.rx_bytes, st.tx_bytes);
     } else {
         fprintf(out, "error: %s\n", e);

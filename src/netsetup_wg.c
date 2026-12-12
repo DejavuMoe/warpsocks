@@ -1,6 +1,6 @@
 /*
- * netsetup_wg.c - kernel WireGuard over generic netlink (what the Go
- * version did through wgctrl): resolve the "wireguard" family, configure
+ * netsetup_wg.c - kernel WireGuard over generic netlink: resolve the
+ * "wireguard" family, configure
  * wg0 with WG_CMD_SET_DEVICE and read the peer with WG_CMD_GET_DEVICE.
  *
  * The kernel validates these messages strictly: every nested attribute
