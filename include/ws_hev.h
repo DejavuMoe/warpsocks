@@ -2,8 +2,7 @@
  * ws_hev.h - renders the hev-socks5-server configuration and supervises
  * the process.
  *
- * Port of the Go version's internal/hev. Implemented in src/hev.c; no
- * OpenSSL.
+ * Implemented in src/hev.c; no OpenSSL.
  */
 #ifndef WS_HEV_H
 #define WS_HEV_H
@@ -56,17 +55,18 @@ int ws_hev_quote(const char *s, ws_buf_t *out);
 /* "debug" for WS_LOG_DEBUG and below, "error" for WS_LOG_ERROR and above, otherwise "warn". */
 const char *ws_hev_log_level(ws_log_level_t level);
 
-/* min(CPUs available to this process, 4), at least 1 (Go: min(runtime.NumCPU(), 4)). */
+/* min(CPUs available to this process, 4), at least 1. */
 int ws_hev_default_workers(void);
 
 /*
- * Writes the config readable only by the hev user: creates the parent
- * directory (0755), creates a sibling mkostemps(..., O_CLOEXEC) temporary
- * file, sets mode 0400, writes the content, fchown()s it to uid:gid and
- * atomically renames it over path (avoiding symlink/reopen issues with an
- * existing 0400 file owned by the hev user).
+ * Writes the config readable only by its owner (the caller, root) and the
+ * hev group: creates the parent directory (0755), creates a sibling
+ * mkostemps(..., O_CLOEXEC) temporary file, sets mode 0440, writes the
+ * content, changes its group to gid (the owner is kept, so reading it back
+ * needs no CAP_DAC_OVERRIDE) and atomically renames it over path (avoiding
+ * symlink/reopen issues with an existing read-only file).
  */
-int ws_hev_write_config(const char *path, const char *content, uid_t uid, gid_t gid, char *err, size_t err_cap);
+int ws_hev_write_config(const char *path, const char *content, gid_t gid, char *err, size_t err_cap);
 
 /*
  * Builds the environment hev runs with: "TZ=<value>" when TZ is set and
@@ -79,7 +79,7 @@ int ws_hev_write_config(const char *path, const char *content, uid_t uid, gid_t 
 int ws_hev_build_child_env(char ***envp_out);
 void ws_hev_free_child_env(char **envp);
 
-/* Runs hev and restarts it on failure (Go: hev.Supervisor). */
+/* Runs hev and restarts it on failure. */
 typedef struct ws_hev_supervisor {
     char bin[WS_PATH_MAX];
     char config_path[WS_PATH_MAX];

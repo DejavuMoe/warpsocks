@@ -27,7 +27,14 @@
  *   Every descriptor is opened with O_CLOEXEC / SOCK_CLOEXEC: the hev child
  *   must inherit nothing but stdin/stdout/stderr.
  *
- * This file and src/util.c do not depend on OpenSSL.
+ * Formats shared with v0.1.x
+ *   warpsocks v0.1.x was written in Go. Where a format must stay what it
+ *   was - identity.json, the log line layout, the quoting in configuration
+ *   errors, durations - the comments name the Go function that defines it
+ *   ("like Go's %q"). Those are specifications, not references to code in
+ *   this repository.
+ *
+ * The foundation (src/util*.c) does not depend on OpenSSL.
  */
 #ifndef WS_UTIL_H
 #define WS_UTIL_H
@@ -53,13 +60,17 @@
 #define WS_OK 0
 #define WS_ERR (-1)
 #define WS_ERR_TIMEOUT (-2) /* the deadline passed */
-#define WS_ERR_STOPPED (-3) /* the ws_stop_t was triggered (Go: context.Canceled) */
+#define WS_ERR_STOPPED (-3) /* the ws_stop_t was triggered */
 
 /* Recommended size for `err` buffers. */
 #define WS_ERR_MAX 512
 
 /* Longest path stored in a fixed field, including the NUL. */
 #define WS_PATH_MAX 4096
+
+/* Time unit conversions for the int64_t nanosecond clocks below. */
+#define WS_NS_PER_SEC INT64_C(1000000000)
+#define WS_NS_PER_MS INT64_C(1000000)
 
 /* ------------------------------------------------------------------ memory */
 
@@ -79,7 +90,7 @@ int ws_str_copy(char *dst, size_t cap, const char *src);
  */
 int ws_str_copyn(char *dst, size_t cap, const char *src, size_t len);
 
-/* Lowercases A-Z in place (Go: strings.ToLower for ASCII input). */
+/* Lowercases A-Z in place. */
 void ws_str_ascii_lower(char *s);
 
 bool ws_str_has_suffix(const char *s, const char *suffix);
@@ -96,7 +107,7 @@ int ws_err_set(char *err, size_t err_cap, const char *fmt, ...) WS_PRINTF(3, 4);
 
 /*
  * Prepends a formatted prefix to the message already in err, giving
- * "<prefix>: <old message>" (Go: fmt.Errorf("prefix: %w", err)). Returns
+ * "<prefix>: <old message>". Returns
  * WS_ERR.
  */
 int ws_err_prefix(char *err, size_t err_cap, const char *fmt, ...) WS_PRINTF(3, 4);
@@ -212,7 +223,7 @@ void ws_vlog(ws_log_level_t level, const char *msg, const char *kvfmt, va_list a
 #define WS_IP_STR_MAX 46       /* longest text form of a ws_ip_t, with NUL */
 #define WS_ENDPOINT_STR_MAX 56 /* "[" ip "]:65535", with NUL */
 
-/* An IPv4 or IPv6 address without zone (Go: netip.Addr). */
+/* An IPv4 or IPv6 address without zone. */
 typedef struct ws_ip {
     uint8_t family; /* 0 = invalid, AF_INET or AF_INET6 */
     union {
@@ -221,7 +232,7 @@ typedef struct ws_ip {
     } addr;
 } ws_ip_t;
 
-/* An address and port (Go: netip.AddrPort). */
+/* An address and port. */
 typedef struct ws_endpoint {
     ws_ip_t ip;
     uint16_t port;
@@ -282,9 +293,9 @@ int ws_endpoint_from_sockaddr(const struct sockaddr *sa, socklen_t len, ws_endpo
 /* ------------------------------------------------------------------ base64 */
 
 typedef enum ws_b64_variant {
-    WS_B64_STD = 0,     /* "+/" alphabet, '=' padding required (Go: StdEncoding) */
-    WS_B64_STD_RAW = 1, /* "+/" alphabet, no padding (Go: RawStdEncoding) */
-    WS_B64_URL_RAW = 2  /* "-_" alphabet, no padding (Go: RawURLEncoding, JWT) */
+    WS_B64_STD = 0,     /* "+/" alphabet, '=' padding required */
+    WS_B64_STD_RAW = 1, /* "+/" alphabet, no padding */
+    WS_B64_URL_RAW = 2  /* "-_" alphabet, no padding */
 } ws_b64_variant_t;
 
 /* Length of the encoding of n bytes, without the NUL. */
@@ -334,10 +345,10 @@ char *ws_trim_whitespace(char *s);
  * digits only, no white space, must fit in int64.
  */
 int ws_parse_i64(const char *s, size_t len, int64_t *out);
-/* Decimal digits only, value 0..65535 (Go: strconv.ParseUint(s, 10, 16)). */
+/* Decimal digits only, value 0..65535. */
 int ws_parse_u16(const char *s, size_t len, uint16_t *out);
 
-/* "512 B", "1.5 KiB", "2.0 GiB" - same output as the Go version's human(). */
+/* "512 B", "1.5 KiB", "2.0 GiB" - same output as v0.1.x. */
 int ws_human_bytes(int64_t n, char *buf, size_t cap);
 /* Whole seconds like Go's time.Duration.String: "0s", "45s", "10m0s", "1h0m5s". */
 int ws_duration_format_sec(int64_t seconds, char *buf, size_t cap);
@@ -360,7 +371,7 @@ int64_t ws_deadline_after_ms(int64_t ms);
 int64_t ws_deadline_min(int64_t a, int64_t b);
 
 /*
- * "2026-11-29T12:00:00Z" (Go: time.RFC3339 in UTC). Years 0000..9999;
+ * "2026-11-29T12:00:00Z" (RFC 3339 in UTC). Years 0000..9999;
  * anything else returns -1.
  */
 int ws_time_format_rfc3339(int64_t epoch_sec, char *buf, size_t cap);
@@ -436,7 +447,7 @@ int ws_tcp_dial(const char *host, uint16_t port, int64_t deadline_ns, const ws_s
  */
 ssize_t ws_fd_read(int fd, void *buf, size_t cap, int64_t deadline_ns, const ws_stop_t *stop, char *err,
                    size_t err_cap);
-/* Reads exactly len bytes (Go: io.ReadFull); early end of stream is WS_ERR. */
+/* Reads exactly len bytes; early end of stream is WS_ERR. */
 int ws_fd_read_full(int fd, void *buf, size_t len, int64_t deadline_ns, const ws_stop_t *stop, char *err,
                     size_t err_cap);
 /* Writes all len bytes to a non-blocking fd. Never raises SIGPIPE on sockets. */
@@ -462,7 +473,7 @@ int ws_read_file(const char *path, size_t max_bytes, ws_buf_t *out, char *err, s
 /* Writes all len bytes to a blocking fd, retrying on EINTR and short writes. */
 int ws_write_all(int fd, const void *buf, size_t len);
 
-/* Creates a directory and its parents (Go: os.MkdirAll). errno on failure. */
+/* Creates a directory and its parents. errno on failure. */
 int ws_mkdir_p(const char *path, mode_t mode);
 
 #endif /* WS_UTIL_H */

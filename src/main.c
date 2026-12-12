@@ -1,15 +1,18 @@
 /*
- * main.c - the command line (Go: cmd/warpsocks/main.go).
+ * main.c - the command line.
  *
- * The command names, the text printed on stdout/stderr and the exit status
- * are part of the Docker image interface.
+ * The command names, the result lines scripts read ("ok warp=...",
+ * "status --json") and the exit status are part of the Docker image
+ * interface.
  */
 #include "ws_app.h"
+#include "ws_app_util.h"
 
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "ws_config.h"
 #include "ws_util.h"
@@ -52,7 +55,7 @@ static void restore_signals(void) {
     ws_stop_close(&g_stop);
 }
 
-/* Go: report - "error: <err>" on stderr and status 1 for a failure. */
+/* "error: <err>" on stderr and status 1 for a failure. */
 static int report(int rc, const char *err) {
     if (rc != WS_OK) {
         fprintf(stderr, "error: %s\n", err);
@@ -75,11 +78,11 @@ static bool is_help(const char *arg) {
 }
 
 /*
- * The number of operands a known command takes after its name, or -1 for
- * an unknown command (reported later, after the configuration).
+ * The most operands a known command takes after its name, or -1 for an
+ * unknown command.
  */
 static int command_operands(const char *cmd) {
-    static const char *const none[] = {"run", "healthcheck", "status", "register", "unregister", "diag", "version"};
+    static const char *const none[] = {"run", "healthcheck", "register", "unregister", "diag", "version"};
     size_t i;
 
     for (i = 0; i < sizeof none / sizeof none[0]; i++) {
@@ -87,7 +90,20 @@ static int command_operands(const char *cmd) {
             return 0;
         }
     }
-    return strcmp(cmd, "license") == 0 ? 1 : -1;
+    return strcmp(cmd, "license") == 0 || strcmp(cmd, "status") == 0 ? 1 : -1;
+}
+
+/*
+ * Whether arg is acceptable as an operand of cmd: the key (or "-" for
+ * standard input) for license, the --json flag for status. Anything else
+ * starting with '-' is a mistyped flag, not a license key, and is refused
+ * before it can be sent anywhere.
+ */
+static bool operand_ok(const char *cmd, const char *arg) {
+    if (strcmp(cmd, "status") == 0) {
+        return strcmp(arg, "--json") == 0;
+    }
+    return arg[0] != '-' || strcmp(arg, "-") == 0;
 }
 
 /*
@@ -108,14 +124,11 @@ static int check_operands(const char *cmd, int argc, char **argv) {
             return WS_EXIT_OK;
         }
     }
-    /*
-     * Operand values are never echoed: on "license" they may be a key. A
-     * leading '-' means a mistyped flag, not a key, and is refused before it
-     * can be sent anywhere.
-     */
+    /* Operand values are never echoed: on "license" they may be a key. */
     for (i = 2; i < 2 + want && i < argc; i++) {
-        if (argv[i] != NULL && argv[i][0] == '-') {
-            fprintf(stderr, "unknown option for %s\n\n%s", cmd, WS_USAGE_TEXT);
+        if (argv[i] != NULL && !operand_ok(cmd, argv[i])) {
+            fprintf(stderr, "%s for %s\n\n%s", argv[i][0] == '-' ? "unknown option" : "unexpected argument", cmd,
+                    WS_USAGE_TEXT);
             return WS_EXIT_CONFIG;
         }
     }
@@ -149,16 +162,32 @@ static int run_command(const char *cmd, int argc, char **argv, const ws_config_t
         return WS_EXIT_OK;
     }
     if (strcmp(cmd, "status") == 0) {
-        return report(ws_app_status(cfg, &g_stop, stdout, err, sizeof err), err);
+        bool healthy = false;
+
+        rc = ws_app_status(cfg, &g_stop, argc > 2, stdout, &healthy, err, sizeof err);
+        if (rc != WS_OK) {
+            return report(rc, err);
+        }
+        return healthy ? WS_EXIT_OK : WS_EXIT_ERROR; /* the reason is the "health:" line / "problem" */
     }
     if (strcmp(cmd, "register") == 0) {
         return report(ws_app_register(cfg, &g_stop, stdout, err, sizeof err), err);
     }
     if (strcmp(cmd, "license") == 0) {
+        char key[WS_LICENSE_MAX];
+
         if (argc < 3) {
-            return report(WS_ERR, "usage: warpsocks license <key>");
+            return report(WS_ERR, "usage: warpsocks license <key> | warpsocks license -");
         }
-        return report(ws_app_set_license(cfg, &g_stop, argv[2], stdout, err, sizeof err), err);
+        if (strcmp(argv[2], "-") != 0) {
+            return report(ws_app_set_license(cfg, &g_stop, argv[2], stdout, err, sizeof err), err);
+        }
+        rc = ws_read_license_key(STDIN_FILENO, &g_stop, key, sizeof key, err, sizeof err);
+        if (rc == WS_OK) {
+            rc = ws_app_set_license(cfg, &g_stop, key, stdout, err, sizeof err);
+        }
+        ws_zeroize(key, sizeof key);
+        return report(rc, err);
     }
     if (strcmp(cmd, "unregister") == 0) {
         return report(ws_app_unregister(cfg, &g_stop, stdout, err, sizeof err), err);
@@ -184,6 +213,11 @@ int ws_app_main(int argc, char **argv) {
     if (strcmp(cmd, "version") == 0 || strcmp(cmd, "--version") == 0) {
         fputs(WARPSOCKS_VERSION "\n", stdout);
         return WS_EXIT_OK;
+    }
+    if (command_operands(cmd) < 0) {
+        /* Before the configuration: a typo must not surface as a configuration error. */
+        print_unknown(cmd);
+        return WS_EXIT_CONFIG;
     }
     if (strcmp(cmd, "diag") == 0) {
         char err[WS_ERR_MAX];

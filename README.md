@@ -70,28 +70,36 @@ curl -x socks5h://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace
 The output should contain `warp=on`. The identity is stored in `./data`; keep it to avoid registering a new
 device on every start.
 
+If you create `./data` yourself, keep it owned by root (`sudo chown root: data`): the container runs
+without `CAP_DAC_OVERRIDE` and cannot write to a directory owned by another user.
+
 ## Configuration
 
-Set variables in `.env`. Secrets also accept a `*_FILE` variant (Docker secrets).
+Set variables in `.env`. `ZT_CLIENT_ID`, `ZT_CLIENT_SECRET`, `ZT_JWT`, `SOCKS_USER` and `SOCKS_PASS`
+also accept a `*_FILE` variant (Docker secrets).
 
 | Variable | Default | Description |
 |---|---|---|
 | `BIND_IP` | `127.0.0.1` | Host address the ports are published on (see [Exposing the proxy](#exposing-the-proxy)) |
 | `SOCKS_PORT` | `1080` | SOCKS5 port (TCP) and first UDP relay port |
-| `UDP_PORT_COUNT` / `UDP_PORT_LAST` | `32` / `1111` | UDP relay ports `SOCKS_PORT`..`UDP_PORT_LAST`; keep both consistent |
+| `UDP_PORT_LAST` | `1111` | Last UDP relay port: the relay ports are `SOCKS_PORT`..`UDP_PORT_LAST` (at most 1024) |
+| `UDP_PORT_COUNT` | derived | Optional; when set, warpsocks refuses to start unless it matches `UDP_PORT_LAST` |
 | `SOCKS_USER` / `SOCKS_PASS` | | Enable username/password authentication |
 | `WARP_MODE` | `consumer` | `consumer` or `zerotrust` |
-| `WARP_LICENSE` | | WARP+ license key (consumer) |
+| `WARP_LICENSE` | | WARP+ license key (consumer); bound automatically at start |
 | `ZT_TEAM` | | Zero Trust team name |
 | `ZT_CLIENT_ID` / `ZT_CLIENT_SECRET` | | Zero Trust service token |
+| `ZT_JWT` | | One-off Access JWT instead of a service token (cannot re-register on its own) |
 | `WARP_EGRESS` | `auto` | `auto` (IPv4 + IPv6), `ipv4` or `ipv6` |
 | `WARP_ENDPOINT` | `auto` | `auto`, `v4`, `v6` or a fixed `IP:port` |
 | `WARP_MTU` | `1280` | Tunnel MTU; `1420` can be slightly faster |
 | `WARP_DNS` | Cloudflare | Comma-separated resolvers for SOCKS domain names (queried through WARP) |
+| `WARP_RESERVED` | `on` | Write the client ID into WireGuard's reserved bytes, like the official client |
+| `SOCKS_WORKERS` | `0` | hev worker threads; `0` = min(CPUs, 4) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 
-UDP: each UDP relay port carries one association per client IP at a time, so `UDP_PORT_COUNT` is the number of
-concurrent UDP associations per client. Host and container port numbers must be identical.
+UDP: each UDP relay port carries one association per client IP at a time, so the number of relay ports is
+the number of concurrent UDP associations per client. Host and container port numbers must be identical.
 
 ## Zero Trust
 
@@ -155,12 +163,19 @@ By default the ports are published on `127.0.0.1` and only the host can use the 
 ## Commands
 
 ```sh
-docker exec warpsocks warpsocks status        # registration, tunnel, IPv4/IPv6 egress
+docker exec warpsocks warpsocks status        # registration, tunnel, IPv4/IPv6 egress; exit 1 when degraded
+docker exec warpsocks warpsocks status --json # the same as JSON (for scripts and monitoring)
 docker exec warpsocks warpsocks healthcheck   # handshake + TCP + UDP through SOCKS5
 docker exec warpsocks warpsocks diag          # links, rules, routes, nftables, WireGuard
-docker exec warpsocks warpsocks license <key> # bind a WARP+ license
+docker exec warpsocks warpsocks register      # register now if there is no identity yet
+docker exec -i warpsocks warpsocks license - < key.txt  # bind a WARP+ license (key on stdin)
 docker exec warpsocks warpsocks unregister    # delete the device at Cloudflare
+docker exec warpsocks warpsocks version
 ```
+
+`license <key>` also works, but puts the key in your shell history; setting `WARP_LICENSE` is simpler still.
+After `unregister` the running service registers a new device on its next health check: stop the container
+(`docker compose down`) if you want it gone for good.
 
 ## Performance
 
@@ -189,7 +204,7 @@ xychart-beta
     bar [22.6, 26.3, 17.3]
 ```
 
-| | warpsocks | warp-docker |
+| | warpsocks v0.1.x | warp-docker |
 |---|---|---|
 | Image download (amd64, compressed) | **5.1 MB** | 386.4 MB |
 | Memory: idle / 4 downloads / 1,000 connections | **5.1 / 10.4 / 23.3 MiB** | 78.2 / 84.0 / 145.0 MiB |

@@ -2,7 +2,7 @@
  * ws_cfapi.h - Cloudflare WARP device registration API (consumer and Zero
  * Trust), plus the TLS and HTTP/1.1 transport it runs on.
  *
- * Port of the Go version's internal/cfapi. Source layout (see Makefile):
+ * Source layout (see Makefile):
  *
  *   src/cfapi_types.c  everything in the "data model" and "pure helpers"
  *                      sections: no I/O, no OpenSSL. watchdog.c links
@@ -86,8 +86,8 @@ typedef struct ws_cf_endpoint {
     char v6[WS_CF_ADDR_MAX];   /* "[2606:4700:d0::a29f:c001]:0" */
     /*
      * The ports of the JSON list that are in 1..65535, in order, at most
-     * WS_CF_MAX_PORTS of them; other entries are dropped while decoding
-     * (the Go version dropped them in PortList). Written back as "ports"
+     * WS_CF_MAX_PORTS of them; other entries are dropped while decoding.
+     * Written back as "ports"
      * and omitted when port_count is 0.
      */
     int ports[WS_CF_MAX_PORTS];
@@ -144,7 +144,7 @@ typedef struct ws_cf_zt_reg_req {
 } ws_cf_zt_reg_req_t;
 
 /*
- * A non-2xx answer from the API (Go: *APIError). API functions take an
+ * A non-2xx answer from the API. API functions take an
  * optional `ws_cf_api_err_t *api_err`: it is cleared on entry and filled
  * when the failure was such an answer, so callers can tell "the server said
  * no" (is_api_err) from transport failures.
@@ -170,10 +170,10 @@ typedef struct ws_cf_api_err {
  * server cannot be mistaken for the previous call's answer.
  */
 void ws_cf_api_err_clear(ws_cf_api_err_t *err);
-/* Go: newAPIError. Builds *out from a status code and response body. */
+/* Builds *out from a status code and response body. */
 void ws_cf_api_err_parse(int http_status, const char *body, size_t body_len, ws_cf_api_err_t *out);
 /*
- * Go: APIError.Error(). "cloudflare api: HTTP 401: code 2016: unauthorized";
+ * "cloudflare api: HTTP 401: code 2016: unauthorized";
  * without a message "cloudflare api: HTTP 400: code 1001", or just
  * "cloudflare api: HTTP 429". The response body is never quoted.
  */
@@ -184,7 +184,7 @@ bool ws_cf_is_unauthorized(const ws_cf_api_err_t *e);
 bool ws_cf_is_rate_limited(const ws_cf_api_err_t *e);
 
 /*
- * Go: decodeDevice. Accepts the bare consumer object and the
+ * Accepts the bare consumer object and the
  * {"result":...,"success":...} envelope of the Zero Trust API. An envelope
  * with "success": false fills *api_err (status 200) and fails. A device
  * without "id" is an error.
@@ -204,7 +204,7 @@ int ws_cf_config_from_json(const ws_json_t *obj, ws_cf_config_t *out, char *err,
 ws_json_t *ws_cf_config_to_json(const ws_cf_config_t *c);
 
 /*
- * Go: Config.Validate. Errors: "registration has no peer",
+ * Errors: "registration has no peer",
  * "registration has no interface address",
  * "registration has no endpoint address".
  */
@@ -240,7 +240,7 @@ int ws_cf_endpoint_addr(const ws_cf_endpoint_t *e, int family, ws_ip_t *out, cha
  */
 size_t ws_cf_endpoint_port_list(const ws_cf_endpoint_t *e, int out[WS_CF_MAX_PORTS]);
 
-/* Whether two configs would produce the same tunnel (Go: configEqual). */
+/* Whether two configs would produce the same tunnel. */
 bool ws_cf_config_equal(const ws_cf_config_t *a, const ws_cf_config_t *b);
 
 /*
@@ -275,8 +275,8 @@ typedef struct ws_tls_opts {
      * Shape the ClientHello like the Android app (Conscrypt): TLS 1.2 only,
      * ECDHE-ECDSA-AES256-GCM-SHA384 and ECDHE-RSA-AES256-GCM-SHA384, curves
      * X25519/P-256/P-384, ALPN http/1.1, session tickets, OCSP status
-     * request and the signature algorithm list of the Go version's
-     * androidHelloSpec(). The consumer API answers 429 to other
+     * request and the Android app's signature algorithm list (the list
+     * v0.1.x sent). The consumer API answers 429 to other
      * fingerprints. When false: ordinary TLS 1.2+ with ALPN http/1.1.
      */
     bool android_hello;

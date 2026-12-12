@@ -67,7 +67,7 @@ static const char *const k_env_keys[] = {
     "WARP_MODE",       "WARP_LICENSE",     "ZT_TEAM",        "ZT_CLIENT_ID",   "ZT_CLIENT_ID_FILE",
     "ZT_CLIENT_SECRET", "ZT_CLIENT_SECRET_FILE", "ZT_JWT",   "ZT_JWT_FILE",    "WARP_EGRESS",
     "WARP_ENDPOINT",   "WARP_MTU",         "WARP_RESERVED",  "WARP_DNS",       "SOCKS_PORT",
-    "UDP_PORT_COUNT",  "SOCKS_UDP_ADDR",   "SOCKS_USER",     "SOCKS_USER_FILE", "SOCKS_PASS",
+    "UDP_PORT_COUNT",  "UDP_PORT_LAST",    "SOCKS_UDP_ADDR",   "SOCKS_USER",     "SOCKS_USER_FILE", "SOCKS_PASS",
     "SOCKS_PASS_FILE", "SOCKS_WORKERS",    "DATA_DIR",       "HEV_BIN",        "LOG_LEVEL",
 };
 
@@ -247,7 +247,7 @@ TEST(go_validation) {
         {"WARP_EGRESS", "both", "WARP_EGRESS must be auto, ipv4 or ipv6, got \"both\""},
         {"WARP_ENDPOINT", "nonsense", "WARP_ENDPOINT must be auto, v4, v6 or IP:port: invalid ip:port \"nonsense\""},
         {"SOCKS_PORT", "70000", "SOCKS_PORT must be an integer in [1, 65535], got \"70000\""},
-        {"SOCKS_UDP_ADDR", "not-an-ip", "SOCKS_UDP_ADDR: ParseAddr(\"not-an-ip\"): unable to parse IP"},
+        {"SOCKS_UDP_ADDR", "not-an-ip", "SOCKS_UDP_ADDR: \"not-an-ip\" is not an IP address"},
         {"WARP_RESERVED", "maybe", "WARP_RESERVED must be on or off, got \"maybe\""},
         /* An attempt to smuggle a second line into resolv.conf. */
         {"WARP_DNS", "1.1.1.1,fe80::1%eth0\nnameserver 192.0.2.1",
@@ -374,6 +374,69 @@ TEST(go_udp_port_range_property) {
     clear_env();
 }
 
+/*
+ * UDP_PORT_LAST (what compose.yaml publishes) decides the relay range when
+ * UDP_PORT_COUNT is unset, and must agree with it when both are set.
+ */
+TEST(udp_port_last) {
+    int first = 0, last = 0;
+
+    clear_env();
+    set("UDP_PORT_LAST", "1111");
+    EXPECT_OK();
+    CHECK_INT(g_cfg.udp_port_count, 32);
+
+    set("SOCKS_PORT", "2000");
+    set("UDP_PORT_LAST", "2063");
+    EXPECT_OK();
+    ws_config_udp_port_range(&g_cfg, &first, &last);
+    CHECK_INT(first, 2000);
+    CHECK_INT(last, 2063);
+    CHECK_INT(g_cfg.udp_port_count, 64);
+
+    set("UDP_PORT_LAST", "2000"); /* one port: the TCP port number itself */
+    EXPECT_OK();
+    CHECK_INT(g_cfg.udp_port_count, 1);
+    set("UDP_PORT_LAST", "3023");
+    EXPECT_OK();
+    CHECK_INT(g_cfg.udp_port_count, 1024);
+    set("UDP_PORT_LAST", "3024");
+    EXPECT_ERROR("UDP_PORT_LAST must be in [2000, 3023], got 3024");
+    set("UDP_PORT_LAST", "1999");
+    EXPECT_ERROR("UDP_PORT_LAST must be in [2000, 3023], got 1999");
+    set("UDP_PORT_LAST", "x");
+    EXPECT_ERROR("UDP_PORT_LAST must be an integer in [1, 65535], got \"x\"");
+
+    /* Near 65535: upper bound is clamped to 65535, and no bogus UDP_PORT_COUNT overflow error is added. */
+    set("SOCKS_PORT", "65530");
+    set("UDP_PORT_LAST", "65535");
+    EXPECT_OK();
+    CHECK_INT(g_cfg.udp_port_count, 6);
+    set("UDP_PORT_LAST", "65000");
+    EXPECT_ERROR("UDP_PORT_LAST must be in [65530, 65535], got 65000");
+    set("UDP_PORT_LAST", "abc");
+    EXPECT_ERROR("UDP_PORT_LAST must be an integer in [1, 65535], got \"abc\"");
+
+    /* Both set: they have to describe the same range. */
+    set("SOCKS_PORT", "1080");
+    set("UDP_PORT_COUNT", "32");
+    set("UDP_PORT_LAST", "1111");
+    EXPECT_OK();
+    CHECK_INT(g_cfg.udp_port_count, 32);
+    set("UDP_PORT_COUNT", "64");
+    EXPECT_ERROR("UDP_PORT_LAST (1111) must equal SOCKS_PORT + UDP_PORT_COUNT - 1 (1143); "
+                 "leave UDP_PORT_COUNT unset to derive it from UDP_PORT_LAST");
+    /* A blank UDP_PORT_COUNT (compose.yaml's ${UDP_PORT_COUNT:-}) counts as unset. */
+    set("UDP_PORT_COUNT", "");
+    set("UDP_PORT_LAST", "1143");
+    EXPECT_OK();
+    CHECK_INT(g_cfg.udp_port_count, 64);
+    /* An invalid count is reported once, without a second message about the range. */
+    set("UDP_PORT_COUNT", "0");
+    EXPECT_ERROR("UDP_PORT_COUNT must be an integer in [1, 1024], got \"0\"");
+    clear_env();
+}
+
 /* Go: TestSecretFromFile */
 TEST(go_secret_from_file) {
     char path[WS_PATH_MAX];
@@ -488,11 +551,11 @@ TEST(all_errors_are_joined_in_order) {
                  "UDP_PORT_COUNT must be an integer in [1, 1024], got \"0\"\n"
                  "SOCKS_WORKERS must be an integer in [0, 64], got \"65\"\n"
                  "WARP_RESERVED must be on or off, got \"maybe\"\n"
-                 "WARP_DNS: ParseAddr(\"x\"): unable to parse IP\n"
-                 "WARP_DNS: ParseAddr(\"y\"): unable to parse IP\n"
-                 "SOCKS_UDP_ADDR: ParseAddr(\"z\"): unable to parse IP\n"
+                 "WARP_DNS: \"x\" is not an IP address\n"
+                 "WARP_DNS: \"y\" is not an IP address\n"
+                 "SOCKS_UDP_ADDR: \"z\" is not an IP address\n"
                  "SOCKS_USER and SOCKS_PASS must be set together\n"
-                 "LOG_LEVEL must be debug, info, warn or error");
+                 "LOG_LEVEL must be debug, info, warn or error, got \"loud\"");
     /* Nothing of a rejected configuration is left behind. */
     CHECK(all_zero(&g_cfg, sizeof g_cfg));
 
@@ -807,13 +870,13 @@ TEST(dns) {
 
     /* Empty items are errors, as in Go. */
     set("WARP_DNS", "1.1.1.1,");
-    EXPECT_ERROR("WARP_DNS: ParseAddr(\"\"): unable to parse IP");
+    EXPECT_ERROR("WARP_DNS: \"\" is not an IP address");
     set("WARP_DNS", "1.1.1.1,,8.8.8.8");
-    EXPECT_ERROR("WARP_DNS: ParseAddr(\"\"): unable to parse IP");
+    EXPECT_ERROR("WARP_DNS: \"\" is not an IP address");
     set("WARP_DNS", "1.1.1.1 8.8.8.8");
-    EXPECT_ERROR("WARP_DNS: ParseAddr(\"1.1.1.1 8.8.8.8\"): unable to parse IP");
+    EXPECT_ERROR("WARP_DNS: \"1.1.1.1 8.8.8.8\" is not an IP address");
     set("WARP_DNS", "dns.example");
-    EXPECT_ERROR("WARP_DNS: ParseAddr(\"dns.example\"): unable to parse IP");
+    EXPECT_ERROR("WARP_DNS: \"dns.example\" is not an IP address");
     set("WARP_DNS", "fe80::1%eth0");
     EXPECT_ERROR("WARP_DNS: \"fe80::1%eth0\": zones are not supported");
 
@@ -852,9 +915,9 @@ TEST(log_level) {
         CHECK_INT(g_cfg.log_level, cases[i].want);
     }
     set("LOG_LEVEL", "verbose");
-    EXPECT_ERROR("LOG_LEVEL must be debug, info, warn or error");
+    EXPECT_ERROR("LOG_LEVEL must be debug, info, warn or error, got \"verbose\"");
     set("LOG_LEVEL", "0");
-    EXPECT_ERROR("LOG_LEVEL must be debug, info, warn or error");
+    EXPECT_ERROR("LOG_LEVEL must be debug, info, warn or error, got \"0\"");
     /* Loading must not change the process log level by itself. */
     CHECK_INT(ws_log_get_level(), WS_LOG_INFO);
     clear_env();

@@ -2,7 +2,6 @@
  * ws_watchdog.h - the watchdog's decision logic and the pure planning
  * helpers of the run loop.
  *
- * Port of the Go version's internal/app/watchdog.go and params.go.
  * Implemented in src/watchdog.c, which is free of I/O (the probe is
  * injected) and links only against the foundation and src/cfapi_types.c,
  * so all of it is unit-tested without a network.

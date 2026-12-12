@@ -1,6 +1,6 @@
 /*
  * app.c - the running service: identity, tunnel, SOCKS server and the
- * watchdog loop (Go: internal/app/run.go).
+ * watchdog loop.
  *
  * Threads
  *   ws_app_run() sets everything up on the calling thread, then starts two
@@ -47,9 +47,6 @@
 #include "ws_netsetup.h"
 #include "ws_watchdog.h"
 
-#define NS_PER_SEC INT64_C(1000000000)
-#define NS_PER_MS INT64_C(1000000)
-
 #define BACKOFF_INITIAL_SEC 30
 #define BACKOFF_RATE_LIMIT_SEC (10 * 60)
 #define BACKOFF_MAX_SEC (30 * 60)
@@ -73,17 +70,20 @@ typedef struct app {
     const ws_stop_t *stop; /* inner token while the workers run */
 } app_t;
 
+/* An address for the log; "none" when there is none. */
 static void fmt_ip(const ws_ip_t *ip, char buf[WS_IP_STR_MAX]) {
-    (void)ws_ip_format(ip, buf, WS_IP_STR_MAX); /* "invalid IP" for none, like netip.Addr{} */
+    if (!ws_ip_is_valid(ip) || ws_ip_format(ip, buf, WS_IP_STR_MAX) != 0) {
+        (void)ws_str_copy(buf, WS_IP_STR_MAX, "none");
+    }
 }
 
 static void fmt_endpoint(const ws_endpoint_t *ep, char buf[WS_ENDPOINT_STR_MAX]) {
     if (ws_endpoint_format(ep, buf, WS_ENDPOINT_STR_MAX) != 0) {
-        (void)ws_str_copy(buf, WS_ENDPOINT_STR_MAX, "invalid AddrPort");
+        (void)ws_str_copy(buf, WS_ENDPOINT_STR_MAX, "none");
     }
 }
 
-/* Go: ensureIdentity - retries registration with backoff (rate limits, network). */
+/* Obtains the identity, retrying registration with backoff (rate limits, network). */
 static int ensure_identity(app_t *a, const ws_stop_t *stop, char *err, size_t err_cap) {
     int64_t backoff = BACKOFF_INITIAL_SEC;
 
@@ -108,7 +108,7 @@ static int ensure_identity(app_t *a, const ws_stop_t *stop, char *err, size_t er
         ws_error("registration failed, retrying", "err=%s in=%s", e, in);
         rc = ws_stop_wait(stop, backoff * 1000);
         if (rc == WS_ERR_STOPPED) {
-            (void)ws_err_set(err, err_cap, "context canceled");
+            (void)ws_err_set(err, err_cap, "stopped");
             return WS_ERR_STOPPED;
         }
         if (rc != WS_OK) {
@@ -118,7 +118,7 @@ static int ensure_identity(app_t *a, const ws_stop_t *stop, char *err, size_t er
     }
 }
 
-/* Go: params - derives the network parameters from config and identity. */
+/* Derives the network parameters from config and identity. */
 static int app_params(app_t *a, ws_net_params_t *p, char *err, size_t err_cap) {
     const ws_config_t *cfg = a->cfg;
     const ws_cf_peer_t *peer;
@@ -238,8 +238,8 @@ static int app_reapply(app_t *a, char *err, size_t err_cap) {
 }
 
 /*
- * Go: refresh - fetches the registration (re-registering if it was
- * deleted) and rebuilds the tunnel when the config changed or rebuild is set.
+ * Fetches the registration (re-registering if it was deleted) and rebuilds
+ * the tunnel when the config changed or rebuild is set.
  */
 static int app_refresh(app_t *a, bool rebuild, bool *applied, char *err, size_t err_cap) {
     ws_timeout_t *t;
@@ -312,7 +312,7 @@ static repair_outcome_t refresh_outcome(const app_t *a, bool applied, const char
     return REPAIR_NOOP;
 }
 
-/* Go: repair - runs one recovery step. REPAIR_FAILED is fatal. */
+/* Runs one recovery step. REPAIR_FAILED is fatal. */
 static repair_outcome_t app_repair(app_t *a, ws_repair_step_t s, char *err, size_t err_cap) {
     char e[WS_ERR_MAX];
     bool applied = false;
@@ -364,31 +364,6 @@ static repair_outcome_t app_repair(app_t *a, ws_repair_step_t s, char *err, size
 
 /* ------------------------------------------------------------------ probes */
 
-/* Go: localProber - reaches hev on the container address, where the UDP relay listens too. */
-static int local_prober(const ws_config_t *cfg, ws_prober_t *p, char *err, size_t err_cap) {
-    ws_ip_t addrs[WS_NET_MAX_LOCAL_ADDRS], host;
-    size_t n = 0;
-
-    memset(p, 0, sizeof *p);
-    if (ws_net_local_addrs(addrs, WS_NET_MAX_LOCAL_ADDRS, &n, err, err_cap) != 0) {
-        return WS_ERR;
-    }
-    host = ws_pick_udp_listen(addrs, n);
-    if (!ws_ip_is_valid(&host)) {
-        (void)ws_ip_parse("127.0.0.1", &host);
-    }
-    if (ws_ip_format(&host, p->host, sizeof p->host) != 0) {
-        return ws_err_set(err, err_cap, "format prober address");
-    }
-    p->port = (uint16_t)cfg->socks_port;
-    if (ws_str_copy(p->user, sizeof p->user, cfg->socks_user) != 0 ||
-        ws_str_copy(p->pass, sizeof p->pass, cfg->socks_pass) != 0) {
-        ws_prober_free(p);
-        return ws_err_set(err, err_cap, "SOCKS credentials too long");
-    }
-    return WS_OK;
-}
-
 typedef struct probe_ctx {
     const ws_prober_t *prober;
     const char *target;
@@ -404,7 +379,7 @@ static int probe_connect(void *ctx, char *err, size_t err_cap) {
 
 /* ------------------------------------------------------------------- watch */
 
-/* The next tick of a ticker started at some point with period d, after now (Go: time.Ticker drops missed ticks). */
+/* The next tick of a ticker with period d after now; missed ticks are dropped. */
 static int64_t ticker_advance(int64_t next, int64_t period, int64_t now) {
     if (next <= now) {
         int64_t missed = (now - next) / period;
@@ -414,28 +389,15 @@ static int64_t ticker_advance(int64_t next, int64_t period, int64_t now) {
     return next;
 }
 
-static int64_t wall_ns_of(const ws_wg_peer_stats_t *st) {
-    int64_t ns;
-
-    if (st->last_handshake_sec == 0 && st->last_handshake_nsec == 0) {
-        return 0;
-    }
-    if (__builtin_mul_overflow(st->last_handshake_sec, NS_PER_SEC, &ns) ||
-        __builtin_add_overflow(ns, st->last_handshake_nsec, &ns)) {
-        return st->last_handshake_sec < 0 ? INT64_MIN + 1 : INT64_MAX;
-    }
-    return ns == 0 ? 1 : ns; /* the epoch itself still counts as a handshake */
-}
-
 /*
- * Go: watch - monitors the tunnel and repairs it. Health means a recent
+ * Monitors the tunnel and repairs it. Health means a recent
  * handshake AND a working TCP connect through the SOCKS server: a deleted
  * registration can keep handshaking for minutes while carrying no data.
  * A non-zero return is fatal; WS_OK means the stop token fired.
  */
 static int app_watch(app_t *a, char *err, size_t err_cap) {
-    const int64_t check_period = (int64_t)WS_CHECK_INTERVAL_SEC * NS_PER_SEC;
-    const int64_t refresh_period = (int64_t)WS_REFRESH_INTERVAL_SEC * NS_PER_SEC;
+    const int64_t check_period = (int64_t)WS_CHECK_INTERVAL_SEC * WS_NS_PER_SEC;
+    const int64_t refresh_period = (int64_t)WS_REFRESH_INTERVAL_SEC * WS_NS_PER_SEC;
     ws_prober_t prober;
     probe_ctx_t pc;
     ws_monitor_t m;
@@ -443,7 +405,7 @@ static int app_watch(app_t *a, char *err, size_t err_cap) {
     bool refreshed;
     int rc = WS_OK, wrc;
 
-    if (local_prober(a->cfg, &prober, err, err_cap) != 0) {
+    if (ws_local_prober(a->cfg, &prober, err, err_cap) != 0) {
         return WS_ERR;
     }
     pc.prober = &prober;
@@ -466,7 +428,7 @@ static int app_watch(app_t *a, char *err, size_t err_cap) {
         bool was_healthy;
 
         if (wake > now) {
-            int64_t ms = (wake - now + NS_PER_MS - 1) / NS_PER_MS;
+            int64_t ms = (wake - now + WS_NS_PER_MS - 1) / WS_NS_PER_MS;
 
             wrc = ws_stop_wait(a->stop, ms);
             if (wrc != WS_OK) {
@@ -514,7 +476,8 @@ static int app_watch(app_t *a, char *err, size_t err_cap) {
         applied_eff = ws_monitor_applied_wall(wall, a->applied_mono_ns, ws_time_now_ns());
         was = ws_monitor_phase(&m);
         was_healthy = was == WS_MON_HEALTHY || was == WS_MON_TOLERATING;
-        v = ws_monitor_check(&m, wall, applied_eff, wall_ns_of(&st), probe_connect, &pc, reason, sizeof reason);
+        v = ws_monitor_check(&m, wall, applied_eff, ws_handshake_wall_ns(&st), probe_connect, &pc, reason,
+                             sizeof reason);
         if (ws_monitor_phase(&m) != was) {
             ws_debug("watchdog phase", "from=%s to=%s", ws_monitor_phase_name(was),
                      ws_monitor_phase_name(ws_monitor_phase(&m)));
@@ -525,7 +488,7 @@ static int app_watch(app_t *a, char *err, size_t err_cap) {
         if (st.has_endpoint) {
             fmt_endpoint(&st.endpoint, ep);
         } else {
-            (void)ws_str_copy(ep, sizeof ep, "<nil>");
+            (void)ws_str_copy(ep, sizeof ep, "none");
         }
         switch (v) {
         case WS_VERDICT_WAIT:
@@ -756,7 +719,7 @@ static int run_workers(app_t *a, const ws_stop_t *stop, bool *hev_unreaped, char
                                                                      : "cannot confirm hev-socks5-server terminated");
         rc = WS_ERR;
     } else if (state == RUN_JOINED && n_started == WORKER_COUNT) {
-        /* Go: the first error from errc. has_first/first_idx are stable now that every worker is joined. */
+        /* The first worker error wins. has_first/first_idx are stable now that every worker is joined. */
         size_t first = sh->has_first ? sh->first_idx : WORKER_HEV;
 
         switch (waited) {
@@ -869,7 +832,7 @@ int ws_app_run(const ws_config_t *cfg, const ws_stop_t *stop, char *err, size_t 
         rc = ws_err_set(err, err_cap, "write hev config: render failed");
         goto out_net;
     }
-    if (ws_hev_write_config(WS_HEV_CONFIG_PATH, ws_buf_cstr(&conf), opts.uid, opts.gid, err, err_cap) != 0) {
+    if (ws_hev_write_config(WS_HEV_CONFIG_PATH, ws_buf_cstr(&conf), opts.gid, err, err_cap) != 0) {
         rc = ws_err_prefix(err, err_cap, "write hev config");
         goto out_net;
     }
