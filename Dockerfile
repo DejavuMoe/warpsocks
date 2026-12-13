@@ -5,7 +5,7 @@
 ARG HEV_REPO=https://github.com/heiher/hev-socks5-server.git
 ARG HEV_COMMIT=78c89caf6e3df12169469d1c97fdbcf83f9c9056
 
-FROM alpine:3.24 AS hev
+FROM alpine:3.25 AS hev
 ARG HEV_REPO
 ARG HEV_COMMIT
 RUN apk add --no-cache build-base git linux-headers
@@ -18,7 +18,7 @@ RUN make -C /src -j"$(nproc)" ENABLE_STATIC=1 \
 # warpsocks itself: C11, linked statically against musl and OpenSSL. Like the
 # hev stage it builds natively for each target platform (release.yml uses
 # native amd64 and arm64 runners, no emulation).
-FROM alpine:3.24 AS build
+FROM alpine:3.25 AS build
 RUN apk add --no-cache build-base linux-headers openssl-dev openssl-libs-static
 WORKDIR /src
 COPY Makefile ./
