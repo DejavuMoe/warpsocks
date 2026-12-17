@@ -56,7 +56,7 @@ jobs:
   # The netsetup "kernel_" tests against the real kernel: wg0, policy rules
   # and routes, the atomic nf_tables batch and its UDP reserved-byte rewrite,
   # NLM_F_DUMP_INTR retries and the fail-closed "prio 110 prohibit" guard.
-  # They run in a throw-away network namespace: an alpine:3.24 container with
+  # They run in a throw-away network namespace: an alpine:3.25 container with
   # no network and only CAP_NET_ADMIN, like the image itself.
   kernel:
     runs-on: ubuntu-24.04
@@ -69,13 +69,13 @@ jobs:
           lsmod | grep -E '^(wireguard|nf_tables) '
       - name: Build test-netsetup (musl, no sanitizers)
         run: |
-          docker run --rm -v "$PWD:/src" -w /src alpine:3.24 sh -ec '
+          docker run --rm -v "$PWD:/src" -w /src alpine:3.25 sh -ec '
             apk add -q --no-cache build-base linux-headers
             make -j"$(nproc)" SANITIZE=0 BUILD_DIR=build/kernel build/kernel/test-nosan/bin/test-netsetup'
       - name: Run test-netsetup with WS_NETSETUP_LIVE=1
         run: |
           docker run --rm --network none --cap-add NET_ADMIN -e WS_NETSETUP_LIVE=1 \
-            -v "$PWD/build/kernel/test-nosan/bin:/t:ro" alpine:3.24 /t/test-netsetup
+            -v "$PWD/build/kernel/test-nosan/bin:/t:ro" alpine:3.25 /t/test-netsetup
 
   image:
     runs-on: ubuntu-24.04
