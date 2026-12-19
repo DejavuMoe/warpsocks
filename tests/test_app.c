@@ -102,6 +102,19 @@ static const char hev_conf[] =
     "  limit-nofile: 65535\n";
 
 /* diag prints the hev config; the password must never be part of it. */
+TEST(refresh_health) {
+    char marker[WS_PATH_MAX];
+    bool failed = false;
+    snprintf(marker, sizeof marker, "%s/failed", ws_test_tmpdir());
+    REQUIRE(ws_refresh_health(marker, &failed, false) == 0);
+    CHECK(access(marker, F_OK) < 0 && errno == ENOENT);
+    REQUIRE(ws_refresh_health(marker, &failed, false) == 0);
+    CHECK(access(marker, F_OK) == 0);
+    REQUIRE(ws_refresh_health(marker, &failed, false) == 0);
+    REQUIRE(ws_refresh_health(marker, &failed, true) == 0);
+    CHECK(!failed && access(marker, F_OK) < 0 && errno == ENOENT);
+}
+
 TEST(mask_passwords) {
     static const char *const want[] = {"  password: '***'\n", "  username: 'password: user'\n",
                                        "  log-file: stderr\n"};
@@ -352,6 +365,10 @@ TEST(status_health_verdict) {
     CHECK(ws_status_healthy(&s, why, sizeof why));
     CHECK_STR(why, "");
     CHECK(ws_status_healthy(&s, NULL, 0));
+    (void)ws_str_copy(s.identity_error, sizeof s.identity_error, "refresh failed");
+    CHECK(!ws_status_healthy(&s, why, sizeof why));
+    CHECK(strcmp(why, "refresh failed") == 0);
+    s.identity_error[0] = '\0';
 
     s.egress[0].ok = false;
     CHECK(!ws_status_healthy(&s, why, sizeof why));

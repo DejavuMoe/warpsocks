@@ -61,6 +61,7 @@ typedef struct app {
     ws_id_manager_t mgr;
     ws_net_t *net;
     ws_identity_t id;
+    bool refresh_failed;
     ws_endpoint_t endpoints[WS_MAX_ENDPOINTS];
     size_t ep_count;
     size_t ep_index;
@@ -266,6 +267,8 @@ static int app_refresh(app_t *a, bool rebuild, bool *applied, char *err, size_t 
     free(t);
     ws_cf_api_err_clear(&api_err);
     rc = ws_timeout_result(rc, outcome, err, err_cap);
+    if (!ws_stop_is_set(a->stop) && ws_refresh_health(WS_REFRESH_FAILED_PATH, &a->refresh_failed, rc == WS_OK) < 0)
+        ws_error("cannot update refresh health", "errno=%d", errno);
     if (rc != WS_OK) {
         reapply = rebuild;
     } else {
@@ -834,6 +837,10 @@ int ws_app_run(const ws_config_t *cfg, const ws_stop_t *stop, char *err, size_t 
     }
     if (ws_hev_write_config(WS_HEV_CONFIG_PATH, ws_buf_cstr(&conf), opts.gid, err, err_cap) != 0) {
         rc = ws_err_prefix(err, err_cap, "write hev config");
+        goto out_net;
+    }
+    if (ws_refresh_health(WS_REFRESH_FAILED_PATH, &a->refresh_failed, true) < 0) {
+        rc = ws_err_set(err, err_cap, "cannot reset identity refresh state");
         goto out_net;
     }
     ws_buf_free_zero(&conf);

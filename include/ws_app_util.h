@@ -24,6 +24,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -32,6 +33,8 @@
 #include "ws_health.h"
 #include "ws_netsetup.h"
 #include "ws_util.h"
+
+int ws_refresh_health(const char *marker, bool *previous_failed, bool success);
 
 /* ------------------------------------------------------------ timeout token */
 
@@ -152,6 +155,7 @@ typedef struct ws_status_egress {
 /* Everything `status` reports. Holds no secret. */
 typedef struct ws_status {
     bool registered;
+    char identity_error[WS_ERR_MAX];
     char source[WS_CONFIG_SOURCE_MAX];
     char device[WS_CF_ID_MAX];
     char account_type[WS_CF_TYPE_MAX];

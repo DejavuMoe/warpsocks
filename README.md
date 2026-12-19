@@ -70,7 +70,7 @@ curl -x socks5h://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace
 The output should contain `warp=on`. The identity is stored in `./data`; keep it to avoid registering a new
 device on every start.
 
-If you create `./data` yourself, keep it owned by root (`sudo chown root: data`): the container runs
+If you create `./data` yourself, keep it owned by root (`sudo chown root:root data && sudo chmod 700 data`): the container runs
 without `CAP_DAC_OVERRIDE` and cannot write to a directory owned by another user.
 
 ## Configuration
@@ -165,13 +165,15 @@ By default the ports are published on `127.0.0.1` and only the host can use the 
 ```sh
 docker exec warpsocks warpsocks status        # registration, tunnel, IPv4/IPv6 egress; exit 1 when degraded
 docker exec warpsocks warpsocks status --json # the same as JSON (for scripts and monitoring)
-docker exec warpsocks warpsocks healthcheck   # handshake + TCP + UDP through SOCKS5
+docker exec warpsocks warpsocks healthcheck   # storage + refresh + handshake + TCP + UDP through SOCKS5
 docker exec warpsocks warpsocks diag          # links, rules, routes, nftables, WireGuard
 docker exec warpsocks warpsocks register      # register now if there is no identity yet
 docker exec -i warpsocks warpsocks license - < key.txt  # bind a WARP+ license (key on stdin)
 docker exec warpsocks warpsocks unregister    # delete the device at Cloudflare
 docker exec warpsocks warpsocks version
 ```
+
+Startup, `healthcheck` and registered `status` checks create and remove an empty temporary file in `DATA_DIR`. Fix the host directory permissions if startup retries. Two consecutive identity refresh failures also degrade health until a refresh succeeds or the service restarts.
 
 `license <key>` also works, but puts the key in your shell history; setting `WARP_LICENSE` is simpler still.
 After `unregister` the running service registers a new device on its next health check: stop the container

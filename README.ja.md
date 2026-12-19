@@ -70,7 +70,7 @@ curl -x socks5h://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace
 出力に `warp=on` が含まれていれば成功です。ID は `./data` に保存されます。起動のたびに新しいデバイスが
 登録されないよう、このディレクトリは残してください。
 
-`./data` を自分で作成する場合は所有者を root にしてください（`sudo chown root: data`）。コンテナは
+`./data` を自分で作成する場合は所有者を root にしてください（`sudo chown root:root data && sudo chmod 700 data`）。コンテナは
 `CAP_DAC_OVERRIDE` なしで動くため、他のユーザーが所有するディレクトリには書き込めません。
 
 ## 設定
@@ -165,13 +165,15 @@ trace が `gateway=off` を示すのは正常です。
 ```sh
 docker exec warpsocks warpsocks status        # 登録情報、トンネル、IPv4/IPv6 の出口。異常時は終了コード 1
 docker exec warpsocks warpsocks status --json # 同じ内容を JSON で（スクリプトや監視向け）
-docker exec warpsocks warpsocks healthcheck   # ハンドシェイク + SOCKS5 経由の TCP と UDP
+docker exec warpsocks warpsocks healthcheck   # 保存先 + 更新 + ハンドシェイク + SOCKS5 経由の TCP と UDP
 docker exec warpsocks warpsocks diag          # インターフェース、ルール、経路、nftables、WireGuard
 docker exec warpsocks warpsocks register      # ID がまだなければ今すぐ登録
 docker exec -i warpsocks warpsocks license - < key.txt  # WARP+ ライセンスを適用（キーは標準入力から）
 docker exec warpsocks warpsocks unregister    # Cloudflare 上のデバイスを削除
 docker exec warpsocks warpsocks version
 ```
+
+起動時、`healthcheck` 実行時、および登録済みの `status` 実行時に、`DATA_DIR` 内で空の一時ファイルを作成して削除します。権限エラーで再試行が続く場合はホスト側のディレクトリ権限を修正してください。登録情報の更新に連続して 2 回失敗すると、更新が成功するかサービスを再起動するまでヘルスチェックは失敗します。
 
 `license <key>` も使えますが、キーがシェル履歴に残ります。`WARP_LICENSE` を設定するのが最も簡単です。
 `unregister` の後も、稼働中のサービスは次のヘルスチェックで新しいデバイスを登録します。完全に止めるには

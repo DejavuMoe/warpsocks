@@ -223,9 +223,28 @@ static int store_error(char *err, size_t cap, const char *op, const char *path, 
     return ws_err_set(err, cap, "%s %s: %s", op, path, ws_strerror(saved, reason, sizeof(reason)));
 }
 
+#define ID_TMP_SIZE (WS_PATH_MAX + sizeof(".XXXXXX.tmp"))
+
+static int identity_temp(const ws_id_store_t *s, char tmp[ID_TMP_SIZE])
+{
+    (void)snprintf(tmp, ID_TMP_SIZE, "%s.XXXXXX.tmp", s->path);
+    /* A concurrent fork+exec must not inherit the private key's file. */
+    return mkostemps(tmp, 4, O_CLOEXEC);
+}
+
+int ws_id_store_probe(const ws_id_store_t *s, char *err, size_t cap)
+{
+    char tmp[ID_TMP_SIZE];
+    int fd = identity_temp(s, tmp);
+    if (fd < 0) return store_error(err, cap, "check DATA_DIR ownership and write access for", s->path, errno);
+    int saved = close(fd) < 0 ? errno : 0;
+    if (unlink(tmp) < 0) saved = errno;
+    return saved ? store_error(err, cap, "clean up identity probe", tmp, saved) : WS_OK;
+}
+
 int ws_id_store_save(const ws_id_store_t *s, const ws_identity_t *id, char *err, size_t cap)
 {
-    char dir[WS_PATH_MAX], tmp[WS_PATH_MAX + sizeof(".XXXXXX.tmp")];
+    char dir[WS_PATH_MAX], tmp[ID_TMP_SIZE];
     const char *slash = strrchr(s->path, '/');
     size_t parent = slash ? (size_t)(slash - s->path) : 0;
     if (!slash) (void)ws_str_copy(dir, sizeof(dir), ".");
@@ -238,9 +257,7 @@ int ws_id_store_save(const ws_id_store_t *s, const ws_identity_t *id, char *err,
     if (rc < 0) {
         rc = ws_err_set(err, cap, "encode identity");
     } else {
-        (void)snprintf(tmp, sizeof(tmp), "%s.XXXXXX.tmp", s->path);
-        /* O_CLOEXEC atomically: a concurrent fork+exec must not inherit the private key's file. */
-        int fd = mkostemps(tmp, 4, O_CLOEXEC);
+        int fd = identity_temp(s, tmp);
         if (fd < 0) {
             rc = store_error(err, cap, "create temporary identity", s->path, errno);
         } else {
@@ -394,6 +411,9 @@ static void apply_license(ws_id_manager_t *m, ws_identity_t *id, const char *fai
 int ws_id_manager_ensure(ws_id_manager_t *m, ws_identity_t *out, ws_cf_api_err_t *ae, char *err, size_t cap)
 {
     ws_cf_api_err_clear(ae);
+    if (ws_mkdir_p(m->cfg->data_dir, 0700) < 0)
+        return store_error(err, cap, "mkdir", m->cfg->data_dir, errno);
+    if (ws_id_store_probe(&m->store, err, cap) < 0) return WS_ERR;
     int rc = ws_id_store_load(&m->store, out, err, cap);
     if (rc < 0) return rc;
     if (rc == 1) {

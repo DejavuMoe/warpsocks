@@ -51,6 +51,15 @@ static void endpoint_str(const ws_wg_peer_stats_t *st, char *buf, size_t cap) {
 
 /* ------------------------------------------------------------- healthcheck */
 
+static int identity_health(const ws_id_store_t *store, char *err, size_t err_cap) {
+    if (ws_id_store_probe(store, err, err_cap) != WS_OK) return WS_ERR;
+    struct stat marker;
+    if (lstat(WS_REFRESH_FAILED_PATH, &marker) == 0)
+        return ws_err_set(err, err_cap, "identity refresh failed at least twice in a row");
+    if (errno != ENOENT) return ws_err_set(err, err_cap, "cannot check identity refresh state");
+    return WS_OK;
+}
+
 int ws_app_healthcheck(const ws_config_t *cfg, const ws_stop_t *stop, FILE *out, char *err, size_t err_cap) {
     int64_t deadline = ws_deadline_after_ms((int64_t)WS_HEALTHCHECK_TIMEOUT_SEC * 1000);
     ws_wg_peer_stats_t st;
@@ -58,6 +67,11 @@ int ws_app_healthcheck(const ws_config_t *cfg, const ws_stop_t *stop, FILE *out,
     ws_trace_t t;
     ws_endpoint_t dns;
     int rc;
+
+    ws_id_store_t store;
+    if (ws_id_store_init(&store, cfg->data_dir) != 0)
+        return ws_err_set(err, err_cap, "identity store: data directory path too long");
+    if (identity_health(&store, err, err_cap) != WS_OK) return WS_ERR;
 
     memset(&st, 0, sizeof st);
     if (ws_net_wg_stats(&st, err, err_cap) != 0) {
@@ -144,6 +158,7 @@ static int status_collect(const ws_config_t *cfg, const ws_stop_t *stop, ws_stat
     rc = ws_id_store_load(&store, id, err, err_cap);
     if (rc > 0) {
         status_registration(s, id);
+        (void)identity_health(&store, s->identity_error, sizeof s->identity_error);
     }
     ws_identity_free(id);
     free(id);

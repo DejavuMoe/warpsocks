@@ -101,6 +101,9 @@ int ws_id_store_init(ws_id_store_t *s, const char *data_dir);
  */
 int ws_id_store_load(const ws_id_store_t *s, ws_identity_t *out, char *err, size_t err_cap);
 
+/* Create and remove an empty temporary file beside the identity. */
+int ws_id_store_probe(const ws_id_store_t *s, char *err, size_t cap);
+
 /*
  * Writes atomically: creates the directory (0700) if needed, writes a new
  * mkstemps() file "identity.json.XXXXXX.tmp" (always 0600, so a stale or

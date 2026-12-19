@@ -67,7 +67,7 @@ curl -x socks5h://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace
 
 输出中应包含 `warp=on`。身份保存在 `./data`，请保留该目录，避免每次启动都注册新设备。
 
-如果自行创建 `./data`，请保持其属主为 root（`sudo chown root: data`）：容器不具备 `CAP_DAC_OVERRIDE`，
+如果自行创建 `./data`，请保持其属主为 root（`sudo chown root:root data && sudo chmod 700 data`）：容器不具备 `CAP_DAC_OVERRIDE`，
 无法写入属于其他用户的目录。
 
 ## 配置
@@ -160,13 +160,15 @@ Device profile 中的设置（Split tunnels、Local domain fallback、Service mo
 ```sh
 docker exec warpsocks warpsocks status        # 注册信息、隧道、IPv4/IPv6 出口；异常时退出码为 1
 docker exec warpsocks warpsocks status --json # 同上，JSON 格式（便于脚本与监控）
-docker exec warpsocks warpsocks healthcheck   # 握手 + 经 SOCKS5 的 TCP 与 UDP
+docker exec warpsocks warpsocks healthcheck   # 存储 + 刷新 + 握手 + 经 SOCKS5 的 TCP 与 UDP
 docker exec warpsocks warpsocks diag          # 网卡、路由规则、路由、nftables、WireGuard
 docker exec warpsocks warpsocks register      # 尚无身份时立即注册
 docker exec -i warpsocks warpsocks license - < key.txt  # 绑定 WARP+ 授权码（从标准输入读取）
 docker exec warpsocks warpsocks unregister    # 在 Cloudflare 删除设备
 docker exec warpsocks warpsocks version
 ```
+
+启动时、执行 `healthcheck` 时，以及 `status` 检测到已有身份时，程序会在 `DATA_DIR` 创建并删除空临时文件。若因权限不足而反复重试，请修复宿主机目录权限。身份连续刷新失败两次也会导致健康检查失败，直到刷新成功或服务重启。
 
 `license <key>` 依然可用，但授权码会留在 shell 历史中；直接设置 `WARP_LICENSE` 更简单。
 `unregister` 之后，运行中的服务会在下一次健康检查时注册新设备；如需彻底停用，请停止容器（`docker compose down`）。
