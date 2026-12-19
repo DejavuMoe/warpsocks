@@ -78,6 +78,24 @@ static size_t dir_count(const char *path, const char *suffix)
     return n;
 }
 
+TEST(store_probe_preserves_identity)
+{
+    const char *dir = ws_test_tmpdir();
+    ws_id_store_t s;
+    ws_identity_t id = {.version = 1, .device_id = "existing"};
+    REQUIRE(ws_id_store_init(&s, dir) == 0);
+    REQUIRE(ws_id_store_save(&s, &id, NULL, 0) == 0);
+    REQUIRE(chmod(dir, 0500) == 0);
+    int rc = ws_id_store_probe(&s, NULL, 0);
+    REQUIRE(chmod(dir, 0700) == 0);
+    if (geteuid() != 0) CHECK(rc < 0);
+    REQUIRE(ws_id_store_probe(&s, NULL, 0) == 0);
+    CHECK_INT(dir_count(dir, ""), 1);
+    REQUIRE(ws_id_store_load(&s, &id, NULL, 0) == 1);
+    CHECK_STR(id.device_id, "existing");
+    ws_identity_free(&id);
+}
+
 TEST(store_round_trip)
 {
     const char *dir = ws_test_tmpdir();

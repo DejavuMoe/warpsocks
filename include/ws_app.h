@@ -26,6 +26,7 @@
 #define WARPSOCKS_VERSION "dev" /* the Makefile passes -DWARPSOCKS_VERSION="$(VERSION)" */
 #endif
 
+#define WS_REFRESH_FAILED_PATH "/run/warpsocks/refresh-failed"
 #define WS_HEV_CONFIG_PATH "/run/warpsocks/hev.yml"
 #define WS_REFRESH_INTERVAL_SEC (6 * 3600)
 
@@ -56,7 +57,7 @@
     "\n" \
     "Commands:\n" \
     "  run            start the service (default)\n" \
-    "  healthcheck    end-to-end check: handshake, TCP and UDP through SOCKS5\n" \
+    "  healthcheck    identity storage, refresh, handshake, TCP and UDP through SOCKS5\n" \
     "  status         registration, tunnel and egress (IPv4/IPv6); exit 1 when degraded\n" \
     "  status --json  the same as JSON\n" \
     "  register       register a device now if there is no identity (wg0 is not touched)\n" \
@@ -132,7 +133,8 @@ int ws_app_main(int argc, char **argv);
 int ws_app_run(const ws_config_t *cfg, const ws_stop_t *stop, char *err, size_t err_cap);
 
 /*
- * `healthcheck`: handshake no older than WS_HANDSHAKE_MAX_AGE_SEC ("wg0:
+ * `healthcheck`: writable identity directory, no repeated refresh failure,
+ * handshake no older than WS_HANDSHAKE_MAX_AGE_SEC ("wg0:
  * no recent handshake (last <time>)"), a trace of
  * WS_HEALTHCHECK_TRACE_HOST through SOCKS that shows WARP ("tcp via
  * socks: ..."), and a DNS query to 1.1.1.1:53 ([2606:4700:4700::1111]:53

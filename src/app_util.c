@@ -18,10 +18,19 @@
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "ws_json.h"
 #include "ws_watchdog.h"
+
+/* A directory marker shares the watchdog verdict with the separate healthcheck process. */
+int ws_refresh_health(const char *marker, bool *previous_failed, bool success) {
+    bool repeated = *previous_failed && !success;
+    *previous_failed = !success;
+    if (repeated) return mkdir(marker, 0700) == 0 || errno == EEXIST ? 0 : -1;
+    return rmdir(marker) == 0 || errno == ENOENT ? 0 : -1;
+}
 
 #define SHORT_ERR_MAX 120
 #define TIMER_THREAD_STACK ((size_t)256 << 10)
@@ -419,6 +428,10 @@ static bool status_endpoint(const ws_status_t *s, char *buf, size_t cap) {
 bool ws_status_healthy(const ws_status_t *s, char *why, size_t why_cap) {
     size_t i;
 
+    if (s->identity_error[0]) {
+        (void)ws_err_set(why, why_cap, "%s", s->identity_error);
+        return false;
+    }
     if (!s->registered) {
         (void)ws_err_set(why, why_cap, "no registration");
         return false;
