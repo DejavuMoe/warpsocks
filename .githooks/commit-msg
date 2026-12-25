@@ -1,60 +1,49 @@
 #!/bin/sh
 set -eu
 
-required='Co-Authored-By: Codex with DeepSeek v4.1 Flash (1M context) <noreply@openai.com>'
-
-if git rev-parse --verify --quiet MERGE_HEAD >/dev/null; then
-    exit 0
-fi
-
-if awk -v required="$required" '
+# Reject AI/agent attribution in commit messages while allowing normal
+# commits and non-agent co-authors (e.g., human contributors, dependabot[bot]).
+if awk '
 {
     sub(/\r$/, "")
     if ($0 ~ /^# -+ >8 -+$/) exit
     if ($0 ~ /^#/) next
-    if ($0 ~ /^[[:space:]]*$/) {
-        in_paragraph = 0
+
+    low = tolower($0)
+
+    # Check attribution trailers for AI/agent identities or domains.
+    if (low ~ /^[[:space:]]*(co-authored-by|authored-by|signed-off-by|committed-by|generated-by|assisted-by|ai-assisted-by)[[:blank:]]*:/) {
+        val = low
+        sub(/^[[:space:]]*[[:alnum:]-]+[[:blank:]]*:[[:space:]]*/, "", val)
+
+        is_ai = 0
+        if (low ~ /^[[:space:]]*ai-assisted-by[[:blank:]]*:/) is_ai = 1
+        if (val ~ /@(users\.noreply\.)?(openai|anthropic|cursor|codeium|windsurf|deepseek)\.com/) is_ai = 1
+        if (val ~ /@cursor\.sh|@aider\.chat|copilot@github\.com|noreply@google\.com/) is_ai = 1
+        if (val ~ /(^|[^[:alnum:]])(claude|codex|copilot|cursor|cursoragent|gemini|antigravity|chatgpt|openai|anthropic|deepseek|aider|windsurf|codeium|devin|junie|opencode|cline|roo[[:space:]]+code|ampcode|qwen|kimi|minimax|sonnet|opus|haiku|gpt-[0-9])([^[:alnum:]]|$)/) is_ai = 1
+
+        if (is_ai) {
+            printf("commit-msg: AI/agent attribution is not allowed: %s\n", $0) > "/dev/stderr"
+            bad = 1
+        }
         next
     }
-    if (!paragraphs && $0 ~ /^(Merge |fixup! |squash! |amend! )/) {
-        exempt = 1
-        exit
-    }
-    if (!in_paragraph) {
-        paragraphs++
-        in_paragraph = 1
-        exact = 0
-        invalid = 0
-        previous_trailer = 0
-        previous_coauthor = 0
-    }
 
-    # Git trailer keys may have whitespace before the colon.
-    if ($0 ~ /^[[:alnum:]-]+[[:blank:]]*:/) {
-        previous_trailer = 1
-        previous_coauthor = tolower($0) ~ /^co-authored-by[[:blank:]]*:/
-        if (previous_coauthor) coauthors++
-        if ($0 == required) exact++
-    } else if ($0 !~ /^[[:blank:]]/ || !previous_trailer || previous_coauthor) {
-        invalid = 1
+    # Reject common AI-generated boilerplate footers in commit body.
+    if (low ~ /generated with \[?(claude|codex|copilot|cursor|gemini|antigravity|ai|chatgpt)/ || $0 ~ /🤖[[:space:]]*Generated with/) {
+        printf("commit-msg: AI/agent attribution footer is not allowed: %s\n", $0) > "/dev/stderr"
+        bad = 1
     }
 }
 END {
-    exit !(exempt || (paragraphs >= 2 && coauthors == 1 && exact == 1 && !invalid))
+    exit bad
 }
 ' "$1"; then
     exit 0
 fi
 
-cat >&2 <<EOF
-commit-msg: End the commit message with a trailer block separated from the body by a blank line.
-Include exactly one Co-Authored-By line, matching this text verbatim:
-
-$required
-
-Remove any existing incorrect or duplicate Co-Authored-By lines, then add
-the line above or pass it directly:
-
-git commit --trailer "$required"
+cat >&2 <<'EOF'
+commit-msg: Remove AI/agent Co-Authored-By trailers and generated-with footers.
+Only human and non-agent contributors (e.g., dependabot[bot]) are allowed.
 EOF
 exit 1
